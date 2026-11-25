@@ -2,6 +2,8 @@
 import argparse
 import json
 import os
+import pickle
+import time
 from pathlib import Path
 
 import torch
@@ -27,6 +29,58 @@ from train_utils import (
     WARMUP_EPOCHS,
     MAX_GRAD_NORM,
 )
+
+
+def _serialized_size(value):
+    """Return application-level pickle payload size, or None if unsupported."""
+
+    try:
+        return int(len(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)))
+    except Exception:
+        return None
+
+
+def _perf_log(site_name, round_num, operation, phase, elapsed=None, **fields):
+    """Emit an aggregate-only structured performance record."""
+
+    record = {
+        "site": site_name,
+        "round": round_num,
+        "operation": operation,
+        "phase": phase,
+    }
+    if elapsed is not None:
+        record["elapsed_seconds"] = float(elapsed)
+    record.update({
+        key: value
+        for key, value in fields.items()
+        if value is not None
+    })
+    print("PERF " + json.dumps(record, sort_keys=True), flush=True)
+
+
+client_send_event_count = 0
+client_receive_event_count = 0
+client_cumulative_send_pickle_estimate_bytes = 0
+client_cumulative_receive_pickle_estimate_bytes = 0
+
+
+def _record_receive(payload_size):
+    global client_receive_event_count
+    global client_cumulative_receive_pickle_estimate_bytes
+    client_receive_event_count += 1
+    if payload_size is not None:
+        client_cumulative_receive_pickle_estimate_bytes += int(payload_size)
+    return client_receive_event_count
+
+
+def _record_send(payload_size):
+    global client_send_event_count
+    global client_cumulative_send_pickle_estimate_bytes
+    client_send_event_count += 1
+    if payload_size is not None:
+        client_cumulative_send_pickle_estimate_bytes += int(payload_size)
+    return client_send_event_count
 
 
 # ============================================================
@@ -347,6 +401,8 @@ def _save_global_evaluation(
         "fp",
         "fn",
         "tp",
+        "loss",
+        "optimization_loss",
         "accuracy",
         "balanced_accuracy",
         "precision",
@@ -357,6 +413,67 @@ def _save_global_evaluation(
         "pr_auc",
         "roc_auc_ci_low",
         "roc_auc_ci_high",
+        "accuracy_bootstrap_sd",
+        "accuracy_ci_low",
+        "accuracy_ci_high",
+        "accuracy_bootstrap_valid",
+        "accuracy_bootstrap_invalid",
+        "balanced_accuracy_bootstrap_sd",
+        "balanced_accuracy_ci_low",
+        "balanced_accuracy_ci_high",
+        "balanced_accuracy_bootstrap_valid",
+        "balanced_accuracy_bootstrap_invalid",
+        "precision_bootstrap_sd",
+        "precision_ci_low",
+        "precision_ci_high",
+        "precision_bootstrap_valid",
+        "precision_bootstrap_invalid",
+        "sensitivity_bootstrap_sd",
+        "sensitivity_ci_low",
+        "sensitivity_ci_high",
+        "sensitivity_bootstrap_valid",
+        "sensitivity_bootstrap_invalid",
+        "specificity_bootstrap_sd",
+        "specificity_ci_low",
+        "specificity_ci_high",
+        "specificity_bootstrap_valid",
+        "specificity_bootstrap_invalid",
+        "f1_bootstrap_sd",
+        "f1_ci_low",
+        "f1_ci_high",
+        "f1_bootstrap_valid",
+        "f1_bootstrap_invalid",
+        "roc_auc_bootstrap_sd",
+        "roc_auc_bootstrap_valid",
+        "roc_auc_bootstrap_invalid",
+        "pr_auc_bootstrap_sd",
+        "pr_auc_ci_low",
+        "pr_auc_ci_high",
+        "pr_auc_bootstrap_valid",
+        "pr_auc_bootstrap_invalid",
+        "patient_loss",
+        "patient_loss_bootstrap_sd",
+        "patient_loss_ci_low",
+        "patient_loss_ci_high",
+        "patient_loss_bootstrap_valid",
+        "patient_loss_bootstrap_invalid",
+        "heldout_evaluation_time_seconds",
+        "heldout_cpu_memory_start_mb",
+        "heldout_cpu_memory_peak_mb",
+        "heldout_cpu_memory_end_mb",
+        "heldout_cpu_memory_increase_mb",
+        "heldout_gpu_memory_allocated_mb",
+        "heldout_gpu_memory_reserved_mb",
+        "heldout_gpu_memory_peak_allocated_mb",
+        "heldout_gpu_memory_peak_reserved_mb",
+        "receive_elapsed_seconds",
+        "receive_payload_size_bytes",
+        "client_send_event_count",
+        "client_receive_event_count",
+        "client_send_pickle_estimate_bytes",
+        "client_receive_pickle_estimate_bytes",
+        "client_cumulative_send_pickle_estimate_bytes",
+        "client_cumulative_receive_pickle_estimate_bytes",
     ]
 
     metrics_path = output_dir / "round_metrics.csv"
@@ -584,7 +701,10 @@ def main(args):
     while flare.is_running():
 
         # Preserve NVFlare model reception.
+        receive_started = time.perf_counter()
+        round_started = receive_started
         input_model = flare.receive()
+        receive_elapsed = float(time.perf_counter() - receive_started)
 
         if input_model is None:
             continue
@@ -592,6 +712,22 @@ def main(args):
         task_name = get_task_name()
 
         round_num = input_model.current_round
+        receive_payload_size = _serialized_size(input_model.params)
+        _record_receive(receive_payload_size)
+        if receive_payload_size is None:
+            per_round_receive_payload = None
+        else:
+            per_round_receive_payload = int(receive_payload_size)
+        round_training_time = 0.0
+        round_validation_time = 0.0
+        _perf_log(
+            site_name,
+            round_num,
+            "flare_receive",
+            "communication",
+            elapsed=receive_elapsed,
+            payload_size_bytes=receive_payload_size,
+        )
 
         # ----------------------------------------------------
         # GLOBAL MODEL EVALUATION TASK
@@ -626,7 +762,17 @@ def main(args):
                 threshold=GLOBAL_EVAL_THRESHOLD,
                 bootstrap_samples=1000,
                 bootstrap_seed=0,
+                criterion=criterion,
             )
+            eval_metrics["receive_elapsed_seconds"] = receive_elapsed
+            eval_metrics["client_receive_event_count"] = client_receive_event_count
+            eval_metrics["client_cumulative_receive_pickle_estimate_bytes"] = (
+                client_cumulative_receive_pickle_estimate_bytes
+            )
+            if receive_payload_size is not None:
+                eval_metrics["receive_payload_size_bytes"] = (
+                    receive_payload_size
+                )
 
             _save_global_evaluation(
                 eval_output_dir,
@@ -672,6 +818,7 @@ def main(args):
             # )
 
             # Only acknowledgement and site identifier leave this client.
+            ack_send_started = time.perf_counter()
             flare.send(
                 flare.FLModel(
                     params=None,
@@ -682,6 +829,16 @@ def main(args):
                         "client_name": site_name
                     },
                 )
+            )
+            ack_send_elapsed = float(time.perf_counter() - ack_send_started)
+            _record_send(None)
+            _perf_log(
+                site_name,
+                round_num,
+                "flare_send",
+                "heldout_evaluation_ack",
+                elapsed=ack_send_elapsed,
+                payload_size_bytes=None,
             )
 
             print(
@@ -795,9 +952,13 @@ def main(args):
                 amp=amp,
                 max_grad_norm=args.max_grad_norm,
                 backbone_frozen=backbone_frozen,
+                phase="training",
             )
 
             steps += len(train_loader)
+            round_training_time += float(
+                train_metrics.get("training_time_seconds", 0.0)
+            )
 
             print(
                 f"[{site_name}] Round {round_num}, "
@@ -810,6 +971,20 @@ def main(args):
                 f"backbone_lr={epoch_rates['backbone']:.3e}, "
                 f"head_lr={epoch_rates['head']:.3e}",
                 flush=True,
+            )
+            _perf_log(
+                site_name,
+                round_num,
+                "run_epoch",
+                "training",
+                elapsed=float(
+                    train_metrics.get("training_time_seconds", 0.0)
+                ),
+                cpu_memory_start_mb=train_metrics.get("cpu_memory_start_mb"),
+                cpu_memory_peak_mb=train_metrics.get("cpu_memory_peak_mb"),
+                cpu_memory_end_mb=train_metrics.get("cpu_memory_end_mb"),
+                gpu_memory_peak_allocated_mb=train_metrics.get("gpu_memory_peak_allocated_mb"),
+                gpu_memory_peak_reserved_mb=train_metrics.get("gpu_memory_peak_reserved_mb"),
             )
 
         # ----------------------------------------------------
@@ -825,6 +1000,22 @@ def main(args):
             optimizer=None,
             amp=amp,
             threshold=args.threshold,
+            phase="validation",
+        )
+        round_validation_time = float(
+            val_metrics.get("validation_time_seconds", 0.0)
+        )
+        _perf_log(
+            site_name,
+            round_num,
+            "run_epoch",
+            "validation",
+            elapsed=round_validation_time,
+            cpu_memory_start_mb=val_metrics.get("cpu_memory_start_mb"),
+            cpu_memory_peak_mb=val_metrics.get("cpu_memory_peak_mb"),
+            cpu_memory_end_mb=val_metrics.get("cpu_memory_end_mb"),
+            gpu_memory_peak_allocated_mb=val_metrics.get("gpu_memory_peak_allocated_mb"),
+            gpu_memory_peak_reserved_mb=val_metrics.get("gpu_memory_peak_reserved_mb"),
         )
 
         print(
@@ -887,6 +1078,12 @@ def main(args):
                 "No floating-point model deltas were produced."
             )
 
+        serialization_started = time.perf_counter()
+        plaintext_payload_size = _serialized_size(model_diff)
+        model_serialization_time = float(
+            time.perf_counter() - serialization_started
+        )
+
         metrics_to_send = {
             "val_loss": float(val_metrics["loss"]),
             "val_accuracy": float(val_metrics["accuracy"]),
@@ -896,7 +1093,48 @@ def main(args):
             "val_f1": float(val_metrics["f1"]),
             "val_roc_auc": float(val_metrics["roc_auc"]),
             "val_pr_auc": float(val_metrics["pr_auc"]),
+            "training_time_seconds": round_training_time,
+            "validation_time_seconds": round_validation_time,
+            "model_serialization_time_seconds": model_serialization_time,
+            "receive_elapsed_seconds": receive_elapsed,
+            "client_send_event_count": client_send_event_count,
+            "client_receive_event_count": client_receive_event_count,
+            "client_cumulative_send_pickle_estimate_bytes": (
+                client_cumulative_send_pickle_estimate_bytes
+            ),
+            "client_cumulative_receive_pickle_estimate_bytes": (
+                client_cumulative_receive_pickle_estimate_bytes
+            ),
         }
+        if plaintext_payload_size is not None:
+            metrics_to_send["client_send_pickle_estimate_bytes"] = int(
+                plaintext_payload_size
+            )
+        if per_round_receive_payload is not None:
+            metrics_to_send["client_receive_pickle_estimate_bytes"] = int(
+                per_round_receive_payload
+            )
+        if receive_payload_size is not None:
+            metrics_to_send["receive_payload_size_bytes"] = (
+                receive_payload_size
+            )
+        if plaintext_payload_size is not None:
+            metrics_to_send["plaintext_payload_size_bytes"] = (
+                plaintext_payload_size
+            )
+        for key in (
+            "cpu_memory_start_mb",
+            "cpu_memory_peak_mb",
+            "cpu_memory_end_mb",
+            "cpu_memory_increase_mb",
+            "gpu_memory_allocated_mb",
+            "gpu_memory_reserved_mb",
+            "gpu_memory_peak_allocated_mb",
+            "gpu_memory_peak_reserved_mb",
+        ):
+            value = val_metrics.get(key)
+            if value is not None:
+                metrics_to_send[key] = float(value)
 
         # Preserve NVFlare DIFF communication.
         output_model = flare.FLModel(
@@ -908,7 +1146,20 @@ def main(args):
             },
         )
 
+        send_started = time.perf_counter()
         flare.send(output_model)
+        send_elapsed = float(time.perf_counter() - send_started)
+        round_total = float(time.perf_counter() - round_started)
+        _record_send(plaintext_payload_size)
+        _perf_log(
+            site_name,
+            round_num,
+            "flare_send",
+            "communication",
+            elapsed=send_elapsed,
+            payload_size_bytes=plaintext_payload_size,
+            round_total_time_seconds=round_total,
+        )
 
         print(
             f"[{site_name}] Sent update for round {round_num}",

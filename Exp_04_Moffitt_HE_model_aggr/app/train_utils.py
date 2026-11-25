@@ -4,12 +4,16 @@ from __future__ import annotations
 import json
 import math
 import random
+import threading
+import time
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+import psutil
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -327,11 +331,146 @@ def _batch_to_device(batch, device):
     return x, y
 
 
+def _phase_resource_snapshot():
+    """Capture supported process RSS and CUDA memory values without resetting CUDA."""
+
+    process_rss_mb = float(
+        psutil.Process().memory_info().rss / (1024 ** 2)
+    )
+
+    snapshot = {
+        "cpu_memory_current_mb": process_rss_mb,
+        "gpu_memory_allocated_mb": None,
+        "gpu_memory_reserved_mb": None,
+        "gpu_memory_peak_allocated_mb": None,
+        "gpu_memory_peak_reserved_mb": None,
+        "cuda_available": bool(torch.cuda.is_available()),
+    }
+
+    if torch.cuda.is_available():
+        snapshot.update({
+            "gpu_memory_allocated_mb": float(
+                torch.cuda.memory_allocated() / (1024 ** 2)
+            ),
+            "gpu_memory_reserved_mb": float(
+                torch.cuda.memory_reserved() / (1024 ** 2)
+            ),
+            "gpu_memory_peak_allocated_mb": float(
+                torch.cuda.max_memory_allocated() / (1024 ** 2)
+            ),
+            "gpu_memory_peak_reserved_mb": float(
+                torch.cuda.max_memory_reserved() / (1024 ** 2)
+            ),
+        })
+
+    return snapshot
+
+
+class _PhaseResourceMonitor:
+    """Sample process RSS and CUDA memory over one instrumented phase."""
+
+    def __init__(self, device, interval=0.05):
+        self.device = torch.device(device)
+        if torch.cuda.is_available() and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.start = _phase_resource_snapshot()
+        self.end = None
+        self.interval = float(interval)
+        self.stop_event = threading.Event()
+        self.cpu_peak = float(
+            self.start["cpu_memory_current_mb"]
+        )
+        if self.start["gpu_memory_allocated_mb"] is not None:
+            self.gpu_peak_allocated = float(
+                self.start["gpu_memory_allocated_mb"]
+            )
+            self.gpu_peak_reserved = float(
+                self.start["gpu_memory_reserved_mb"]
+            )
+        else:
+            self.gpu_peak_allocated = None
+            self.gpu_peak_reserved = None
+        self.thread = threading.Thread(
+            target=self._sample,
+            daemon=True,
+        )
+        self.thread.start()
+
+    def _sample(self):
+        while not self.stop_event.wait(self.interval):
+            snapshot = _phase_resource_snapshot()
+            self.cpu_peak = max(
+                self.cpu_peak,
+                snapshot["cpu_memory_current_mb"],
+            )
+            if (
+                snapshot["gpu_memory_allocated_mb"] is not None
+                and self.gpu_peak_allocated is not None
+            ):
+                self.gpu_peak_allocated = max(
+                    self.gpu_peak_allocated,
+                    snapshot["gpu_memory_allocated_mb"],
+                )
+                self.gpu_peak_reserved = max(
+                    self.gpu_peak_reserved,
+                    snapshot["gpu_memory_reserved_mb"],
+                )
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=1.0)
+        if torch.cuda.is_available() and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.end = _phase_resource_snapshot()
+        self.cpu_peak = max(
+            self.cpu_peak,
+            self.end["cpu_memory_current_mb"],
+        )
+        if (
+            self.end["gpu_memory_allocated_mb"] is not None
+            and self.gpu_peak_allocated is not None
+        ):
+            self.gpu_peak_allocated = max(
+                self.gpu_peak_allocated,
+                self.end["gpu_memory_allocated_mb"],
+            )
+            self.gpu_peak_reserved = max(
+                self.gpu_peak_reserved,
+                self.end["gpu_memory_reserved_mb"],
+            )
+
+    def fields(self):
+        start_rss = self.start["cpu_memory_current_mb"]
+        end_rss = self.end["cpu_memory_current_mb"]
+        fields = {
+            "cpu_memory_start_mb": start_rss,
+            "cpu_memory_peak_mb": float(self.cpu_peak),
+            "cpu_memory_end_mb": end_rss,
+            "cpu_memory_increase_mb": float(end_rss - start_rss),
+            "gpu_memory_start_allocated_mb": (
+                self.start["gpu_memory_allocated_mb"]
+            ),
+            "gpu_memory_start_reserved_mb": (
+                self.start["gpu_memory_reserved_mb"]
+            ),
+            "gpu_memory_peak_allocated_mb": self.gpu_peak_allocated,
+            "gpu_memory_peak_reserved_mb": self.gpu_peak_reserved,
+            "gpu_memory_end_allocated_mb": (
+                self.end["gpu_memory_allocated_mb"]
+            ),
+            "gpu_memory_end_reserved_mb": (
+                self.end["gpu_memory_reserved_mb"]
+            ),
+        }
+        return fields
+
+
 # ============================================================
 # METRICS
 # ============================================================
 
-def compute_metrics(
+def _calculate_metrics(
     y_true,
     probabilities,
     threshold=0.5,
@@ -356,6 +495,11 @@ def compute_metrics(
     if len(y_true) == 0:
         raise ValueError(
             "Cannot calculate metrics for an empty dataset."
+        )
+
+    if np.any((y_true < 0) | (y_true > 1)):
+        raise ValueError(
+            "Labels must contain only binary values 0 and 1."
         )
 
     if not np.isfinite(probabilities).all():
@@ -397,11 +541,15 @@ def compute_metrics(
             accuracy_score(y_true, predictions)
         ),
 
-        "balanced_accuracy": float(
-            balanced_accuracy_score(
-                y_true,
-                predictions,
+        "balanced_accuracy": (
+            float(
+                balanced_accuracy_score(
+                    y_true,
+                    predictions,
+                )
             )
+            if has_both_classes
+            else float("nan")
         ),
 
         "precision": float(
@@ -461,11 +609,159 @@ def compute_metrics(
     }
 
 
+def _add_bootstrap_uncertainty(
+    metrics,
+    y_true,
+    probabilities,
+    threshold,
+    per_example_losses,
+    bootstrap_samples,
+    bootstrap_seed,
+):
+    """Add paired, class-stratified patient bootstrap estimates."""
+
+    metric_names = [
+        "accuracy",
+        "balanced_accuracy",
+        "precision",
+        "sensitivity",
+        "specificity",
+        "f1",
+        "roc_auc",
+        "pr_auc",
+    ]
+
+    if per_example_losses is not None:
+        metric_names.append("patient_loss")
+
+    if isinstance(bootstrap_samples, bool):
+        raise ValueError("bootstrap_samples must be a non-negative integer.")
+    try:
+        bootstrap_samples_integer = int(bootstrap_samples)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "bootstrap_samples must be a non-negative integer."
+        ) from exc
+    if (
+        bootstrap_samples_integer != bootstrap_samples
+        or bootstrap_samples_integer < 0
+    ):
+        raise ValueError("bootstrap_samples must be a non-negative integer.")
+    bootstrap_samples = bootstrap_samples_integer
+
+    y_true = np.asarray(y_true, dtype=np.int64).reshape(-1)
+    probabilities = np.asarray(probabilities, dtype=np.float64).reshape(-1)
+
+    if len(y_true) != len(probabilities):
+        raise ValueError("Labels and probabilities have different lengths.")
+
+    if per_example_losses is not None:
+        per_example_losses = np.asarray(
+            per_example_losses,
+            dtype=np.float64,
+        ).reshape(-1)
+        if len(per_example_losses) != len(y_true):
+            raise ValueError(
+                "Per-example losses and labels have different lengths."
+            )
+        if not np.isfinite(per_example_losses).all():
+            raise ValueError("Per-example losses contain non-finite values.")
+        metrics["patient_loss"] = float(np.mean(per_example_losses))
+
+    estimates = {name: [] for name in metric_names}
+    classes = np.unique(y_true)
+    rng = np.random.default_rng(bootstrap_seed)
+
+    if bootstrap_samples and len(classes) > 0:
+        class_indices = [np.flatnonzero(y_true == label) for label in classes]
+
+        for _ in range(int(bootstrap_samples)):
+            sampled_indices = np.concatenate(
+                [
+                    rng.choice(indices, size=len(indices), replace=True)
+                    for indices in class_indices
+                ]
+            )
+
+            replicate = _calculate_metrics(
+                y_true[sampled_indices],
+                probabilities[sampled_indices],
+                threshold=threshold,
+            )
+            if per_example_losses is not None:
+                replicate["patient_loss"] = float(
+                    np.mean(per_example_losses[sampled_indices])
+                )
+
+            for name in metric_names:
+                value = replicate[name]
+                if np.isfinite(value):
+                    estimates[name].append(float(value))
+
+    for name in metric_names:
+        values = np.asarray(estimates[name], dtype=np.float64)
+        valid = int(values.size)
+        invalid = int(bootstrap_samples) - valid
+
+        enough_replicates = valid >= 2
+        if enough_replicates:
+            metrics[f"{name}_bootstrap_sd"] = float(
+                np.std(values, ddof=1)
+            )
+            ci_low, ci_high = np.percentile(values, [2.5, 97.5])
+            metrics[f"{name}_ci_low"] = float(ci_low)
+            metrics[f"{name}_ci_high"] = float(ci_high)
+        else:
+            metrics[f"{name}_bootstrap_sd"] = float("nan")
+            metrics[f"{name}_ci_low"] = float("nan")
+            metrics[f"{name}_ci_high"] = float("nan")
+
+        metrics[f"{name}_bootstrap_valid"] = valid
+        metrics[f"{name}_bootstrap_invalid"] = invalid
+
+    # Recall is retained for compatibility, but is the same statistic as sensitivity.
+    for suffix in (
+        "bootstrap_sd",
+        "ci_low",
+        "ci_high",
+        "bootstrap_valid",
+        "bootstrap_invalid",
+    ):
+        metrics[f"recall_{suffix}"] = metrics[f"sensitivity_{suffix}"]
+
+
+def compute_metrics(
+    y_true,
+    probabilities,
+    threshold=0.5,
+    per_example_losses=None,
+    bootstrap_samples=1000,
+    bootstrap_seed=0,
+):
+    """Calculate original-sample metrics and patient-bootstrap uncertainty."""
+
+    metrics = _calculate_metrics(
+        y_true,
+        probabilities,
+        threshold=threshold,
+    )
+    _add_bootstrap_uncertainty(
+        metrics=metrics,
+        y_true=y_true,
+        probabilities=probabilities,
+        threshold=threshold,
+        per_example_losses=per_example_losses,
+        bootstrap_samples=bootstrap_samples,
+        bootstrap_seed=bootstrap_seed,
+    )
+    return metrics
+
+
 # ============================================================
 # ONE TRAINING OR EVALUATION EPOCH
 # ============================================================
 
-def run_epoch(
+def _run_epoch_impl(
     model,
     loader,
     criterion,
@@ -475,6 +771,9 @@ def run_epoch(
     threshold=0.5,
     max_grad_norm: Optional[float] = MAX_GRAD_NORM,
     backbone_frozen: bool = False,
+    bootstrap_samples=1000,
+    bootstrap_seed=0,
+    phase=None,
 ):
     """
     Run one training or evaluation epoch.
@@ -486,6 +785,14 @@ def run_epoch(
     """
 
     device = torch.device(device)
+    if torch.cuda.is_available() and device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+    if phase is None:
+        phase = "training" if optimizer is not None else "validation"
+
+    phase_started = time.perf_counter()
+    resource_start = _phase_resource_snapshot()
 
     training = optimizer is not None
 
@@ -509,6 +816,7 @@ def run_epoch(
 
     all_labels = []
     all_probabilities = []
+    all_per_example_losses = []
 
     for batch in loader:
 
@@ -553,6 +861,21 @@ def run_epoch(
                     y,
                 )
 
+                if not isinstance(criterion, nn.CrossEntropyLoss):
+                    raise TypeError(
+                        "Per-example loss uncertainty requires "
+                        "nn.CrossEntropyLoss."
+                    )
+
+                per_example_loss = F.cross_entropy(
+                    logits.detach(),
+                    y,
+                    weight=criterion.weight,
+                    ignore_index=criterion.ignore_index,
+                    reduction="none",
+                    label_smoothing=criterion.label_smoothing,
+                )
+
             if training:
 
                 loss.backward()
@@ -585,6 +908,9 @@ def run_epoch(
         all_probabilities.extend(
             probabilities.cpu().tolist()
         )
+        all_per_example_losses.extend(
+            per_example_loss.detach().cpu().tolist()
+        )
 
     if total_examples == 0:
         raise ValueError(
@@ -595,12 +921,84 @@ def run_epoch(
         all_labels,
         all_probabilities,
         threshold=threshold,
+        per_example_losses=all_per_example_losses,
+        bootstrap_samples=bootstrap_samples,
+        bootstrap_seed=bootstrap_seed,
     )
 
-    metrics["loss"] = float(
+    optimization_loss = float(
         total_loss / total_examples
     )
+    metrics["loss"] = optimization_loss
+    metrics["optimization_loss"] = optimization_loss
+    if torch.cuda.is_available() and device.type == "cuda":
+        torch.cuda.synchronize(device)
+    phase_elapsed = float(time.perf_counter() - phase_started)
+    resource_end = _phase_resource_snapshot()
 
+    time_field = (
+        "training_time_seconds"
+        if phase == "training"
+        else "validation_time_seconds"
+    )
+    metrics[time_field] = phase_elapsed
+    start_rss = resource_start["cpu_memory_current_mb"]
+    end_rss = resource_end["cpu_memory_current_mb"]
+    metrics["cpu_memory_start_mb"] = start_rss
+    metrics["cpu_memory_end_mb"] = end_rss
+    metrics["cpu_memory_peak_mb"] = float(max(start_rss, end_rss))
+    metrics["cpu_memory_increase_mb"] = float(end_rss - start_rss)
+    if resource_end["gpu_memory_allocated_mb"] is not None:
+        metrics["gpu_memory_allocated_mb"] = resource_end["gpu_memory_allocated_mb"]
+        metrics["gpu_memory_reserved_mb"] = resource_end["gpu_memory_reserved_mb"]
+        metrics["gpu_memory_peak_allocated_mb"] = resource_end["gpu_memory_peak_allocated_mb"]
+        metrics["gpu_memory_peak_reserved_mb"] = resource_end["gpu_memory_peak_reserved_mb"]
+    else:
+        metrics["gpu_memory_allocated_mb"] = None
+        metrics["gpu_memory_reserved_mb"] = None
+        metrics["gpu_memory_peak_allocated_mb"] = None
+        metrics["gpu_memory_peak_reserved_mb"] = None
+
+    return metrics
+
+
+def run_epoch(
+    model,
+    loader,
+    criterion,
+    device,
+    optimizer=None,
+    amp=True,
+    threshold=0.5,
+    max_grad_norm: Optional[float] = MAX_GRAD_NORM,
+    backbone_frozen: bool = False,
+    bootstrap_samples=1000,
+    bootstrap_seed=0,
+    phase=None,
+):
+    """Run an epoch while sampling process and CUDA memory for the phase."""
+
+    monitor = _PhaseResourceMonitor(device)
+    try:
+        metrics = _run_epoch_impl(
+            model=model,
+            loader=loader,
+            criterion=criterion,
+            device=device,
+            optimizer=optimizer,
+            amp=amp,
+            threshold=threshold,
+            max_grad_norm=max_grad_norm,
+            backbone_frozen=backbone_frozen,
+            bootstrap_samples=bootstrap_samples,
+            bootstrap_seed=bootstrap_seed,
+            phase=phase,
+        )
+    finally:
+        monitor.stop()
+
+    if monitor.end is not None:
+        metrics.update(monitor.fields())
     return metrics
 
 
@@ -1135,7 +1533,7 @@ def evaluate(
     )
 
 
-def predict_with_pids(
+def _predict_with_pids_impl(
     model,
     loader,
     device,
@@ -1143,6 +1541,7 @@ def predict_with_pids(
     threshold=0.17259,
     bootstrap_samples=1000,
     bootstrap_seed=0,
+    criterion=None,
 ):
     """
     Evaluate a sequential held-out loader and retain local patient IDs.
@@ -1191,6 +1590,21 @@ def predict_with_pids(
     all_labels = []
 
     all_probabilities = []
+    all_per_example_losses = []
+    total_loss = 0.0
+    total_examples = 0
+
+    if criterion is None:
+        criterion = make_criterion()
+    if not isinstance(criterion, nn.CrossEntropyLoss):
+        raise TypeError(
+            "Per-example held-out loss requires nn.CrossEntropyLoss."
+        )
+
+    if torch.cuda.is_available() and device.type == "cuda":
+        torch.cuda.synchronize(device)
+    heldout_started = time.perf_counter()
+    heldout_resource_start = _phase_resource_snapshot()
 
     with torch.no_grad():
 
@@ -1207,6 +1621,20 @@ def predict_with_pids(
             ):
 
                 logits = model(x)
+
+                batch_loss = criterion(
+                    logits,
+                    y,
+                )
+
+                per_example_loss = F.cross_entropy(
+                    logits,
+                    y,
+                    weight=criterion.weight,
+                    ignore_index=criterion.ignore_index,
+                    reduction="none",
+                    label_smoothing=criterion.label_smoothing,
+                )
 
             if (
                 logits.ndim != 2
@@ -1229,6 +1657,14 @@ def predict_with_pids(
             all_probabilities.extend(
                 probabilities.detach().cpu().tolist()
             )
+            all_per_example_losses.extend(
+                per_example_loss.detach().cpu().tolist()
+            )
+            total_loss += (
+                float(batch_loss.detach().item())
+                * y.shape[0]
+            )
+            total_examples += int(y.shape[0])
 
     y_true = np.asarray(
         all_labels,
@@ -1249,53 +1685,35 @@ def predict_with_pids(
         y_true,
         probabilities,
         threshold=threshold,
+        per_example_losses=all_per_example_losses,
+        bootstrap_samples=bootstrap_samples,
+        bootstrap_seed=bootstrap_seed,
     )
-
-    # Seeded patient-level bootstrap confidence interval for ROC-AUC.
-    rng = np.random.default_rng(
-        bootstrap_seed
-    )
-
-    bootstrap_auc = []
-
-    if len(np.unique(y_true)) == 2:
-
-        for _ in range(int(bootstrap_samples)):
-
-            indices = rng.choice(
-                len(y_true),
-                size=len(y_true),
-                replace=True,
-            )
-
-            sampled_labels = y_true[indices]
-
-            if len(np.unique(sampled_labels)) < 2:
-                continue
-
-            bootstrap_auc.append(
-                roc_auc_score(
-                    sampled_labels,
-                    probabilities[indices],
-                )
-            )
-
-    if bootstrap_auc:
-
-        ci_low, ci_high = np.percentile(
-            bootstrap_auc,
-            [2.5, 97.5],
-        )
-
-        metrics["roc_auc_ci_low"] = float(ci_low)
-
-        metrics["roc_auc_ci_high"] = float(ci_high)
-
+    if total_examples:
+        evaluation_loss = float(total_loss / total_examples)
+        metrics["loss"] = evaluation_loss
+        metrics["optimization_loss"] = evaluation_loss
+    if torch.cuda.is_available() and device.type == "cuda":
+        torch.cuda.synchronize(device)
+    heldout_elapsed = float(time.perf_counter() - heldout_started)
+    heldout_resource_end = _phase_resource_snapshot()
+    metrics["heldout_evaluation_time_seconds"] = heldout_elapsed
+    start_rss = heldout_resource_start["cpu_memory_current_mb"]
+    end_rss = heldout_resource_end["cpu_memory_current_mb"]
+    metrics["heldout_cpu_memory_start_mb"] = start_rss
+    metrics["heldout_cpu_memory_end_mb"] = end_rss
+    metrics["heldout_cpu_memory_peak_mb"] = float(max(start_rss, end_rss))
+    metrics["heldout_cpu_memory_increase_mb"] = float(end_rss - start_rss)
+    if heldout_resource_end["gpu_memory_allocated_mb"] is not None:
+        metrics["heldout_gpu_memory_allocated_mb"] = heldout_resource_end["gpu_memory_allocated_mb"]
+        metrics["heldout_gpu_memory_reserved_mb"] = heldout_resource_end["gpu_memory_reserved_mb"]
+        metrics["heldout_gpu_memory_peak_allocated_mb"] = heldout_resource_end["gpu_memory_peak_allocated_mb"]
+        metrics["heldout_gpu_memory_peak_reserved_mb"] = heldout_resource_end["gpu_memory_peak_reserved_mb"]
     else:
-
-        metrics["roc_auc_ci_low"] = float("nan")
-
-        metrics["roc_auc_ci_high"] = float("nan")
+        metrics["heldout_gpu_memory_allocated_mb"] = None
+        metrics["heldout_gpu_memory_reserved_mb"] = None
+        metrics["heldout_gpu_memory_peak_allocated_mb"] = None
+        metrics["heldout_gpu_memory_peak_reserved_mb"] = None
 
     predictions = (
         probabilities >= threshold
@@ -1316,4 +1734,40 @@ def predict_with_pids(
         )
     ]
 
+    return metrics, rows
+
+
+def predict_with_pids(
+    model,
+    loader,
+    device,
+    amp=True,
+    threshold=0.17259,
+    bootstrap_samples=1000,
+    bootstrap_seed=0,
+    criterion=None,
+):
+    """Run held-out evaluation with phase-level resource sampling."""
+
+    monitor = _PhaseResourceMonitor(device)
+    try:
+        metrics, rows = _predict_with_pids_impl(
+            model=model,
+            loader=loader,
+            device=device,
+            amp=amp,
+            threshold=threshold,
+            bootstrap_samples=bootstrap_samples,
+            bootstrap_seed=bootstrap_seed,
+            criterion=criterion,
+        )
+    finally:
+        monitor.stop()
+
+    if monitor.end is not None:
+        heldout_fields = {
+            f"heldout_{key}": value
+            for key, value in monitor.fields().items()
+        }
+        metrics.update(heldout_fields)
     return metrics, rows

@@ -18,14 +18,14 @@ from nvflare.app_opt.pt.in_process_client_api_executor import (
     PTInProcessClientAPIExecutor,
 )
 
-from nvflare.app_opt.he.intime_accumulate_model_aggregator import (
-    HEInTimeAccumulateWeightedAggregator,
-)
-
-
 EXPERIMENT_DIR = Path(__file__).resolve().parents[1]
 APP_DIR = EXPERIMENT_DIR / "app"
 SCRIPTS_DIR = EXPERIMENT_DIR / "scripts"
+MOFFITT_APP_DIR = (
+    Path.home()
+    / "Exp_04_Moffitt_HE_model_aggr"
+    / "app"
+)
 
 CONTROLLER_SOURCE = (
     SCRIPTS_DIR / "he_evaluating_scatter_and_gather.py"
@@ -387,12 +387,18 @@ def main():
     for name in REQUIRED_FILES:
         if not (APP_DIR / name).is_file():
             raise FileNotFoundError(APP_DIR / name)
+        if not (MOFFITT_APP_DIR / name).is_file():
+            raise FileNotFoundError(MOFFITT_APP_DIR / name)
 
     if not CONTROLLER_SOURCE.is_file():
         raise FileNotFoundError(CONTROLLER_SOURCE)
 
     if not HE_COMPONENTS_SOURCE.is_file():
         raise FileNotFoundError(HE_COMPONENTS_SOURCE)
+    if not (MOFFITT_APP_DIR / "he_components.py").is_file():
+        raise FileNotFoundError(
+            MOFFITT_APP_DIR / "he_components.py"
+        )
 
     output = args.output.expanduser().resolve()
 
@@ -411,8 +417,12 @@ def main():
 
     sys.path.insert(0, str(APP_DIR))
     sys.path.insert(0, str(SCRIPTS_DIR))
+    sys.path.insert(0, str(APP_DIR))
 
     from model import SybilNLSTClassifier
+    from he_components import (
+        InstrumentedHEInTimeAccumulateWeightedAggregator,
+    )
     from he_evaluating_scatter_and_gather import (
         HEEvaluatingScatterAndGather,
     )
@@ -464,7 +474,7 @@ def main():
     )
 
     aggregator_id = job.to_server(
-        HEInTimeAccumulateWeightedAggregator(
+        InstrumentedHEInTimeAccumulateWeightedAggregator(
             expected_data_kind=__import__(
                 "nvflare.apis.dxo",
                 fromlist=["DataKind"],
@@ -510,30 +520,46 @@ def main():
 
         staging = Path(temp_dir)
 
-        for name in REQUIRED_FILES:
-            shutil.copy2(
-                APP_DIR / name,
-                staging / name,
-            )
-
-        entrypoint = staging / "nlst_client_entry.py"
-        entrypoint.write_text(
-            ENTRYPOINT,
-            encoding="utf-8",
-        )
-
         for site in CLIENT_SITES:
+            if site == "site-1":
+                site_app_dir = MOFFITT_APP_DIR
+            elif site == "external-site-1":
+                site_app_dir = APP_DIR
+            else:
+                raise RuntimeError(
+                    f"Unexpected client site: {site}"
+                )
+
+            site_staging = staging / site
+            site_staging.mkdir(parents=True)
+
+            for name in REQUIRED_FILES:
+                shutil.copy2(
+                    site_app_dir / name,
+                    site_staging / name,
+                )
+
+            entrypoint = site_staging / "nlst_client_entry.py"
+            entrypoint.write_text(
+                ENTRYPOINT,
+                encoding="utf-8",
+            )
 
             # Client source files.
             for name in (*REQUIRED_FILES, "nlst_client_entry.py"):
                 job.to(
-                    str(staging / name),
+                    str(site_staging / name),
                     site,
                 )
 
             # Client-side HE component module and secret context.
+            site_he_components = (
+                MOFFITT_APP_DIR / "he_components.py"
+                if site == "site-1"
+                else APP_DIR / "he_components.py"
+            )
             job.add_file_to(
-                str(HE_COMPONENTS_SOURCE),
+                str(site_he_components),
                 site,
                 app_folder_type="custom",
             )

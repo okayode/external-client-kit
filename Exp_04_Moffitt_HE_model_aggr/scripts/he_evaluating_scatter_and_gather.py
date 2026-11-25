@@ -1,5 +1,11 @@
 # import gc
+import json
+import pickle
 import threading
+import time
+
+import psutil
+import torch
 
 from nvflare.apis.dxo import DataKind, from_shareable
 from nvflare.apis.fl_constant import ReturnCode
@@ -16,6 +22,48 @@ from nvflare.app_common.app_constant import AppConstants
 from nvflare.app_common.app_event_type import AppEventType
 from nvflare.app_common.workflows.scatter_and_gather import ScatterAndGather
 from nvflare.security.logging import secure_format_exception
+
+
+def _serialized_size(value):
+    try:
+        return int(len(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)))
+    except Exception:
+        return None
+
+
+def _server_resource_snapshot():
+    snapshot = {
+        "cpu_memory_current_mb": float(
+            psutil.Process().memory_info().rss / (1024 ** 2)
+        ),
+        "gpu_memory_allocated_mb": None,
+        "gpu_memory_reserved_mb": None,
+    }
+    if torch.cuda.is_available():
+        snapshot["gpu_memory_allocated_mb"] = float(
+            torch.cuda.memory_allocated() / (1024 ** 2)
+        )
+        snapshot["gpu_memory_reserved_mb"] = float(
+            torch.cuda.memory_reserved() / (1024 ** 2)
+        )
+    return snapshot
+
+
+def _server_perf_log(round_num, operation, phase, elapsed=None, **fields):
+    record = {
+        "site": "server",
+        "round": round_num,
+        "operation": operation,
+        "phase": phase,
+    }
+    if elapsed is not None:
+        record["elapsed_seconds"] = float(elapsed)
+    record.update({
+        key: value
+        for key, value in fields.items()
+        if value is not None
+    })
+    print("PERF " + json.dumps(record, sort_keys=True), flush=True)
 
 
 class HEEvaluatingScatterAndGather(ScatterAndGather):
@@ -155,6 +203,9 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
                     before_task_sent_cb=self._prepare_train_task_data,
                     result_received_cb=self._process_train_result,
                 )
+                global_payload_size = _serialized_size(data_shareable)
+                broadcast_started = time.perf_counter()
+                broadcast_resource_start = _server_resource_snapshot()
                 # Match NVFLARE ScatterAndGather client tracking.
                 self._current_failed_clients = set()
                 self._current_num_targets = len(self._engine.get_clients())
@@ -168,6 +219,19 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
                     fl_ctx=fl_ctx,
                     abort_signal=abort_signal,
                 )
+                broadcast_elapsed = float(
+                    time.perf_counter() - broadcast_started
+                )
+                broadcast_resource_end = _server_resource_snapshot()
+                _server_perf_log(
+                    self._current_round,
+                    "server_train_task_broadcast_wait",
+                    "server_global_distribution",
+                    elapsed=broadcast_elapsed,
+                    global_model_payload_size_bytes=global_payload_size,
+                    cpu_memory_start_mb=broadcast_resource_start["cpu_memory_current_mb"],
+                    cpu_memory_end_mb=broadcast_resource_end["cpu_memory_current_mb"],
+                )
 
                 if self._check_abort_signal(fl_ctx, abort_signal):
                     return
@@ -177,7 +241,24 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
                     AppEventType.BEFORE_AGGREGATION,
                     fl_ctx,
                 )
+                aggregation_started = time.perf_counter()
+                aggregation_resource_start = _server_resource_snapshot()
                 aggr_result = self.aggregator.aggregate(fl_ctx)
+                aggregation_elapsed = float(
+                    time.perf_counter() - aggregation_started
+                )
+                aggregation_resource_end = _server_resource_snapshot()
+                _server_perf_log(
+                    self._current_round,
+                    "server_encrypted_aggregation",
+                    "server_aggregation",
+                    elapsed=aggregation_elapsed,
+                    server_aggregation_time_seconds=aggregation_elapsed,
+                    cpu_memory_start_mb=aggregation_resource_start["cpu_memory_current_mb"],
+                    cpu_memory_end_mb=aggregation_resource_end["cpu_memory_current_mb"],
+                    gpu_memory_allocated_mb=aggregation_resource_end["gpu_memory_allocated_mb"],
+                    gpu_memory_reserved_mb=aggregation_resource_end["gpu_memory_reserved_mb"],
+                )
                 self.fire_event_with_data(
                     AppEventType.AFTER_AGGREGATION,
                     fl_ctx,
@@ -346,6 +427,8 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
             timeout=self.eval_timeout,
             result_received_cb=self._process_global_eval_result,
         )
+        eval_payload_size = _serialized_size(eval_shareable)
+        eval_broadcast_started = time.perf_counter()
 
         self.broadcast_and_wait(
             task=eval_task,
@@ -354,6 +437,16 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
             min_responses=len(self.eval_targets),
             wait_time_after_min_received=0,
             abort_signal=abort_signal,
+        )
+        eval_broadcast_elapsed = float(
+            time.perf_counter() - eval_broadcast_started
+        )
+        _server_perf_log(
+            self._current_round,
+            "server_heldout_broadcast_wait",
+            "server_global_distribution",
+            elapsed=eval_broadcast_elapsed,
+            global_model_payload_size_bytes=eval_payload_size,
         )
 
         if abort_signal.triggered:

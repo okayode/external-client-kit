@@ -6,6 +6,16 @@ The primary external-institution workflow documented here is the `Exp_01_UPMC/`.
 
 Raw institutional data remain on the participating institution's infrastructure. UPMC uses its own locally stored `NLST_UPMC` dataset.
 
+## Experiment implementations
+
+### Exp_01_UPMC
+
+Exp_01 is the original Moffitt-UPMC federated-learning experiment in this repository. It uses the Sybil R3D-18 3D CT classifier at Moffitt and UPMC, with each institution retaining its local NLST training, validation, and held-out test data. The server aggregates the two clients' model updates with FedAvg and distributes the updated global model back to the sites. The implementation also adds held-out global-model evaluation after successful federation rounds.
+
+### Exp_04_Moffitt_HE_model_aggr
+
+Exp_04 extends the same Moffitt-UPMC Sybil R3D-18 CT-classification workflow by encrypting client model updates with TenSEAL CKKS homomorphic encryption before they are sent to the AWS server. The server performs aggregation in encrypted space and does not possess the HE secret key. Exp_04 also adds patient-level predictive bootstrap uncertainty, together with instrumentation for training, validation, held-out evaluation, communication payload estimates, HE encryption/decryption and serialization, CPU/GPU memory, and server aggregation costs.
+
 ## 1. Joint Moffitt-UPMC architecture
 
 The coordinated NLST experiment uses two NVFlare clients and the existing AWS EC2 aggregation server:
