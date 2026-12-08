@@ -299,6 +299,8 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
                     fl_ctx,
                 )
 
+                del aggr_result
+
                 if self._check_abort_signal(fl_ctx, abort_signal):
                     return
 
@@ -394,7 +396,7 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
 
         Only a completion acknowledgement is accepted from each site. Metrics
         and patient-level predictions remain at the institution, as in the
-        existing Exp_02_UPMC client implementation.
+        existing Exp_04_UPMC client implementation.
         """
         self._evaluation_responses = set()
         self._evaluation_errors = {}
@@ -529,7 +531,7 @@ class HEEvaluatingScatterAndGather(ScatterAndGather):
                     "Evaluation acknowledgement metrics must be a dictionary."
                 )
 
-            # Exp_02_UPMC's evaluation client intentionally returns only this
+            # Exp_04_UPMC's evaluation client intentionally returns only this
             # acknowledgement. Do not transmit predictions or patient-level
             # evaluation results to the server.
             unexpected_metrics = set(metrics) - {"evaluation_complete"}

@@ -42,10 +42,10 @@ DEFAULT_MODEL = (
 DEFAULT_OUTPUT = (
     Path.home()
     / "nlst_fed_jobs"
-    / "Exp_02_UPMC_HE_site_specific_v1"
+    / "Exp_04_UPMC_HE_site_specific_v1"
 )
 
-JOB_NAME = "nlst_upmc_moffitt_exp02_he"
+JOB_NAME = "nlst_upmc_moffitt_exp04_he"
 
 SERVER_SITE = "server"
 CLIENT_SITES = ("site-1", "external-site-1")
@@ -330,7 +330,7 @@ def validate_export(output, artifact, eval_timeout):
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Build the site-specific Exp_02_UPMC HE job. "
+            "Build the site-specific Exp_04_UPMC HE job. "
             "Exports only; does not modify startup kits or submit jobs."
         )
     )
@@ -515,7 +515,7 @@ def main():
 
     # Build each client application separately.
     with tempfile.TemporaryDirectory(
-        prefix="nlst_exp02_he_"
+        prefix="nlst_exp04_he_"
     ) as temp_dir:
 
         staging = Path(temp_dir)
@@ -621,7 +621,7 @@ def main():
     )
 
     print()
-    print("========== EXP_02_UPMC HE EXPORT ==========")
+    print("========== EXP_04_UPMC HE EXPORT ==========")
     print(f"Export directory: {output}")
     print(f"Job name: {JOB_NAME}")
     print("Clients: site-1, external-site-1")

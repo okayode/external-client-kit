@@ -1,6 +1,7 @@
 
 import argparse
 import json
+import math
 import os
 import pickle
 import time
@@ -30,6 +31,49 @@ from train_utils import (
     MAX_GRAD_NORM,
 )
 
+
+def _format_metric_ci(metrics, metric_name):
+    """Format a metric point estimate and its bootstrap 95% CI."""
+
+    estimate = metrics.get(metric_name)
+    ci_low = metrics.get(f"{metric_name}_ci_low")
+    ci_high = metrics.get(f"{metric_name}_ci_high")
+
+    try:
+        estimate = float(estimate)
+        ci_low = float(ci_low)
+        ci_high = float(ci_high)
+    except (TypeError, ValueError, OverflowError):
+        return f"{metric_name}=NA (95% CI unavailable)"
+
+    if not all(map(math.isfinite, (estimate, ci_low, ci_high))):
+        return f"{metric_name}={estimate:.4f} (95% CI unavailable)"
+
+    return (
+        f"{metric_name}={estimate:.4f} "
+        f"(95% CI: {ci_low:.4f}, {ci_high:.4f})"
+    )
+
+
+def _format_metric_report(metrics):
+    """Format all predictive metrics and patient-loss uncertainty."""
+
+    metric_names = (
+        "patient_loss",
+        "accuracy",
+        "balanced_accuracy",
+        "precision",
+        "sensitivity",
+        "specificity",
+        "f1",
+        "roc_auc",
+        "pr_auc",
+    )
+
+    return ", ".join(
+        _format_metric_ci(metrics, name)
+        for name in metric_names
+    )
 
 def _serialized_size(value):
     """Return application-level pickle payload size, or None if unsupported."""
@@ -113,7 +157,7 @@ def parse_args():
 
     # Federated training.
     parser.add_argument("--local_epochs", type=int, default=1)
-    parser.add_argument("--total_rounds", type=int, default=12)
+    parser.add_argument("--total_rounds", type=int, default=20)
 
     # Centralized-reference optimizer settings.
     parser.add_argument(
@@ -154,7 +198,7 @@ def parse_args():
     )
 
     parser.add_argument("--no_amp", action="store_true")
-    parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--threshold", type=float, default=None, help="Deprecated; thresholds are calibrated from validation data.")
 
     args = parser.parse_args()
 
@@ -253,8 +297,12 @@ def parse_args():
     if args.max_grad_norm <= 0:
         parser.error("--max_grad_norm must be positive.")
 
-    if not 0 <= args.threshold <= 1:
-        parser.error("--threshold must be between 0 and 1.")
+    if args.threshold is not None:
+        print(
+            "WARNING: The legacy --threshold setting is ignored; "
+            "thresholds are calibrated from validation data.",
+            flush=True,
+        )
 
     return args
 
@@ -263,7 +311,6 @@ def parse_args():
 # GLOBAL EVALUATION CONFIGURATION
 # ============================================================
 
-GLOBAL_EVAL_THRESHOLD = 0.17259
 
 
 # ============================================================
@@ -336,35 +383,6 @@ def _load_received_model(model, params):
         strict=True,
     )
 
-# def _load_received_model(model, params):
-#     """
-#     Load global model parameters received from NVFlare.
-
-#     Convert NumPy arrays to PyTorch tensors when necessary.
-#     """
-
-#     if params is None:
-#         raise RuntimeError(
-#             "Received model parameters are None."
-#         )
-
-#     if not isinstance(params, dict):
-#         raise TypeError(
-#             "Expected received model parameters to be a dictionary."
-#         )
-
-#     global_state_dict = {
-#         name: torch.as_tensor(value.copy())
-#         if not torch.is_tensor(value)
-#         else value
-#         for name, value in params.items()
-#     }
-
-#     model.load_state_dict(
-#         global_state_dict,
-#         strict=True,
-#     )
-
 
 # ============================================================
 # LOCAL GLOBAL-MODEL EVALUATION OUTPUT
@@ -394,6 +412,7 @@ def _save_global_evaluation(
         "site_name",
         "round",
         "threshold",
+        "threshold_youden_j",
         "n",
         "positive_count",
         "negative_count",
@@ -754,15 +773,37 @@ def main(args):
 
             model.to(device)
 
+            # Calibrate this aggregated global model using validation data
+            # from this site only. The held-out test loader is not involved.
+            calibration_metrics = run_epoch(
+                model=model,
+                loader=val_loader,
+                criterion=criterion,
+                device=device,
+                optimizer=None,
+                amp=amp,
+                threshold=None,
+                phase="validation_calibration",
+            )
+            calibration_threshold = float(
+                calibration_metrics["threshold"]
+            )
+
+            # Preserve the existing per-round held-out test evaluation.
+            # The test loader receives the threshold selected above.
             eval_metrics, prediction_rows = predict_with_pids(
                 model=model,
                 loader=test_loader,
                 device=device,
                 amp=amp,
-                threshold=GLOBAL_EVAL_THRESHOLD,
+                threshold=calibration_threshold,
                 bootstrap_samples=1000,
                 bootstrap_seed=0,
                 criterion=criterion,
+            )
+            eval_metrics["threshold"] = calibration_threshold
+            eval_metrics["threshold_youden_j"] = float(
+                calibration_metrics["threshold_youden_j"]
             )
             eval_metrics["receive_elapsed_seconds"] = receive_elapsed
             eval_metrics["client_receive_event_count"] = client_receive_event_count
@@ -783,39 +824,13 @@ def main(args):
             )
 
             print(
-                "[{}] Round {} held-out test: "
-                "n={}, ROC-AUC={:.4f}, PR-AUC={:.4f}, "
-                "balanced accuracy={:.4f}, "
-                "ROC-AUC 95% CI=({:.4f}, {:.4f}), "
-                "sensitivity={:.4f}, specificity={:.4f}".format(
-                    site_name,
-                    round_num,
-                    eval_metrics["n"],
-                    eval_metrics["roc_auc"],
-                    eval_metrics["pr_auc"],
-                    eval_metrics["balanced_accuracy"],
-                    eval_metrics["roc_auc_ci_low"],
-                    eval_metrics["roc_auc_ci_high"],
-                    eval_metrics["sensitivity"],
-                    eval_metrics["specificity"],
-                ),
+                f"[{site_name}] Round {round_num} held-out test: "
+                f"n={eval_metrics['n']}, "
+                f"threshold={eval_metrics['threshold']:.5f}, "
+                f"Youden_J={eval_metrics['threshold_youden_j']:.5f}, "
+                f"{_format_metric_report(eval_metrics)}",
                 flush=True,
             )
-
-            # print(
-            #     f"[{site_name}] Round {round_num} held-out test: "
-            #     f"n={eval_metrics['n']}, "
-            #     f"ROC-AUC={eval_metrics['roc_auc']:.4f}, "
-            #     f"PR-AUC={eval_metrics['pr_auc']:.4f}, "
-            #     f"balanced accuracy="
-            #     f"{eval_metrics['balanced_accuracy']:.4f}, "
-            #     f"ROC-AUC 95% CI="
-            #     f"({eval_metrics['roc_auc_ci_low']:.4f}, "
-            #     f"{eval_metrics['roc_auc_ci_high']:.4f}),"
-            #     f"sensitivity={eval_metrics['sensitivity']:.4f}, "
-            #     f"specificity={eval_metrics['specificity']:.4f}, "
-            #     flush=True,
-            # )
 
             # Only acknowledgement and site identifier leave this client.
             ack_send_started = time.perf_counter()
@@ -966,7 +981,7 @@ def main(args):
                 f"global epoch {global_epoch}/"
                 f"{total_training_epochs}: "
                 f"loss={train_metrics['loss']:.4f}, "
-                f"accuracy={train_metrics['accuracy']:.4f}, "
+                f"{_format_metric_report(train_metrics)}, "
                 f"backbone_frozen={backbone_frozen}, "
                 f"backbone_lr={epoch_rates['backbone']:.3e}, "
                 f"head_lr={epoch_rates['head']:.3e}",
@@ -999,7 +1014,7 @@ def main(args):
             device=device,
             optimizer=None,
             amp=amp,
-            threshold=args.threshold,
+            threshold=None,
             phase="validation",
         )
         round_validation_time = float(
@@ -1019,32 +1034,13 @@ def main(args):
         )
 
         print(
-            "[{}] Round {} validation: "
-            "loss={:.4f}, accuracy={:.4f}, ROC-AUC={:.4f}, "
-            "PR-AUC={:.4f}, sensitivity={:.4f}, "
-            "specificity={:.4f}".format(
-                site_name,
-                round_num,
-                val_metrics["loss"],
-                val_metrics["accuracy"],
-                val_metrics["roc_auc"],
-                val_metrics["pr_auc"],
-                val_metrics["sensitivity"],
-                val_metrics["specificity"],
-            ),
+            f"[{site_name}] Round {round_num} validation: "
+            f"loss={val_metrics['loss']:.4f}, "
+            f"threshold={val_metrics['threshold']:.5f}, "
+            f"Youden_J={val_metrics['threshold_youden_j']:.5f}, "
+            f"{_format_metric_report(val_metrics)}",
             flush=True,
         )
-
-        # print(
-        #     f"[{site_name}] Round {round_num} validation: "
-        #     f"loss={val_metrics['loss']:.4f}, "
-        #     f"accuracy={val_metrics['accuracy']:.4f}, "
-        #     f"ROC-AUC={val_metrics['roc_auc']:.4f}, "
-        #     f"PR-AUC={val_metrics['pr_auc']:.4f},"
-        #     f"sensitivity={val_metrics['sensitivity']:.4f}, "
-        #     f"specificity={val_metrics['specificity']:.4f}",
-        #     flush=True,
-        # )
 
         # ----------------------------------------------------
         # MODEL DELTA CALCULATION

@@ -23,6 +23,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
     roc_auc_score,
+    roc_curve,
 )
 
 
@@ -730,6 +731,64 @@ def _add_bootstrap_uncertainty(
         metrics[f"recall_{suffix}"] = metrics[f"sensitivity_{suffix}"]
 
 
+def select_youden_threshold(y_true, probabilities):
+    """Select a classification threshold by maximizing Youden's J.
+
+    This function must receive validation labels and validation probabilities
+    only. It returns (threshold, Youden_J). Ties are resolved by choosing the
+    highest threshold, making the result deterministic and slightly favoring
+    specificity when multiple thresholds have the same Youden score.
+    """
+
+    y_true = np.asarray(y_true, dtype=np.int64).reshape(-1)
+    probabilities = np.asarray(
+        probabilities, dtype=np.float64
+    ).reshape(-1)
+
+    if len(y_true) == 0 or len(y_true) != len(probabilities):
+        raise ValueError(
+            "Threshold calibration requires equally sized, non-empty "
+            "validation labels and probabilities."
+        )
+
+    if np.any((y_true < 0) | (y_true > 1)):
+        raise ValueError("Validation labels must be binary (0 or 1).")
+
+    if not np.isfinite(probabilities).all():
+        raise ValueError("Validation probabilities must be finite.")
+
+    if np.any((probabilities < 0.0) | (probabilities > 1.0)):
+        raise ValueError("Validation probabilities must be in [0, 1].")
+
+    if len(np.unique(y_true)) != 2:
+        raise ValueError(
+            "Both classes must be present in validation data for "
+            "Youden threshold calibration."
+        )
+
+    false_positive_rate, true_positive_rate, thresholds = roc_curve(
+        y_true,
+        probabilities,
+        drop_intermediate=False,
+    )
+
+    finite = np.isfinite(thresholds)
+    if not np.any(finite):
+        raise RuntimeError("No finite validation threshold was generated.")
+
+    youden_j = true_positive_rate - false_positive_rate
+    best_score = float(np.max(youden_j[finite]))
+    candidates = np.flatnonzero(
+        finite & np.isclose(youden_j, best_score, rtol=0.0, atol=1e-12)
+    )
+
+    # roc_curve returns thresholds in descending order; explicitly choose
+    # the largest threshold among ties for deterministic behavior.
+    best_index = candidates[np.argmax(thresholds[candidates])]
+
+    return float(thresholds[best_index]), best_score
+
+
 def compute_metrics(
     y_true,
     probabilities,
@@ -917,6 +976,13 @@ def _run_epoch_impl(
             "DataLoader produced no batches."
         )
 
+    threshold_youden_j = None
+    if threshold is None:
+        threshold, threshold_youden_j = select_youden_threshold(
+            all_labels,
+            all_probabilities,
+        )
+
     metrics = compute_metrics(
         all_labels,
         all_probabilities,
@@ -925,6 +991,9 @@ def _run_epoch_impl(
         bootstrap_samples=bootstrap_samples,
         bootstrap_seed=bootstrap_seed,
     )
+    metrics["threshold"] = float(threshold)
+    if threshold_youden_j is not None:
+        metrics["threshold_youden_j"] = float(threshold_youden_j)
 
     optimization_loss = float(
         total_loss / total_examples
@@ -1538,7 +1607,7 @@ def _predict_with_pids_impl(
     loader,
     device,
     amp=True,
-    threshold=0.17259,
+    threshold=None,
     bootstrap_samples=1000,
     bootstrap_seed=0,
     criterion=None,
@@ -1551,6 +1620,16 @@ def _predict_with_pids_impl(
     """
 
     from torch.utils.data import SequentialSampler
+
+    if threshold is None:
+        raise ValueError(
+            "predict_with_pids requires an explicit threshold selected "
+            "using validation data; test data must never calibrate it."
+        )
+
+    threshold = float(threshold)
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("threshold must be in [0, 1].")
 
     device = torch.device(device)
 
@@ -1742,7 +1821,7 @@ def predict_with_pids(
     loader,
     device,
     amp=True,
-    threshold=0.17259,
+    threshold=None,
     bootstrap_samples=1000,
     bootstrap_seed=0,
     criterion=None,

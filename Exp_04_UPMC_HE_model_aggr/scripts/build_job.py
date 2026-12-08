@@ -30,10 +30,10 @@ DEFAULT_MODEL = (
 DEFAULT_OUTPUT = (
     Path.home()
     / "nlst_fed_jobs"
-    / "Exp_02_UPMC_HE_v1"
+    / "Exp_04_UPMC_HE_v1"
 )
 
-JOB_NAME = "nlst_upmc_moffitt_exp02_he"
+JOB_NAME = "nlst_upmc_moffitt_exp04_he"
 
 REQUIRED_FILES = (
     "client.py",
@@ -296,7 +296,7 @@ def validate_export(
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Build the independent Exp_02_UPMC NLST federated-learning "
+            "Build the independent Exp_04_UPMC NLST federated-learning "
             "job with post-aggregation global-model evaluation. "
             "This script exports a job only; it does not modify NVFlare "
             "startup kits or submit the job."
@@ -471,7 +471,7 @@ def main():
     )
 
     print()
-    print("========== EXP_02_UPMC JOB EXPORT ==========")
+    print("========== EXP_04_UPMC JOB EXPORT ==========")
     print(f"Export directory: {output}")
     print(f"Experiment directory: {EXPERIMENT_DIR}")
     print(f"Job name: {JOB_NAME}")
