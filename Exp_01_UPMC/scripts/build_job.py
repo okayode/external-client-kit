@@ -313,7 +313,7 @@ def main():
 
     parser.add_argument("--clients", type=int, default=2)
     parser.add_argument("--min-clients", type=int, default=2)
-    parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--eval-timeout", type=int, default=3600)
 
     args = parser.parse_args()

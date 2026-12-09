@@ -59,7 +59,7 @@ def parse_args():
 
     # Federated training.
     parser.add_argument("--local_epochs", type=int, default=1)
-    parser.add_argument("--total_rounds", type=int, default=12)
+    parser.add_argument("--total_rounds", type=int, default=20)
 
     # Centralized-reference optimizer settings.
     parser.add_argument(
