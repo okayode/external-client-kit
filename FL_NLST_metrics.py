@@ -64,6 +64,18 @@ HELDOUT_RE = re.compile(
     r"Round\s+(?P<round>\d+)\s+held-out test:\s*(?P<metrics>.*)"
 )
 PERF_RE = re.compile(r"\bPERF\s+(\{.*\})")
+
+# NVFlare Communicator records report actual serialized transfer sizes/times.
+UPLOAD_RE = re.compile(
+    r"SubmitUpdate to:\s*server\.\s*size:\s*[^()]+\((?P<bytes>[\d,]+)\s*Bytes\)\.\s*time:\s*(?P<seconds>[\d.]+)\s*seconds",
+    re.IGNORECASE,
+)
+DOWNLOAD_RE = re.compile(
+    r"Received from server\.\s*getTask:\s*(?P<task>[A-Za-z0-9_]+)\s+"
+    r"size:\s*[^()]+\((?P<bytes>[\d,]+)\s*Bytes\)\s+"
+    r"time:\s*(?P<seconds>[\d.]+)\s*seconds",
+    re.IGNORECASE,
+)
 METRIC_RE = re.compile(
     r"(?P<name>[A-Za-z][A-Za-z0-9 _/%.-]*?)\s*=\s*"
     r"(?P<value>[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)"
@@ -165,6 +177,9 @@ def parse_log(log_path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     eval_start_times: dict[int, datetime] = {}
     latest_eval_task_time: datetime | None = None
     test_class_counts: tuple[int, int] | None = None  # (negative, positive)
+    current_train_task_round: int | None = None
+    active_task_name: str | None = None
+    next_train_task_round = 0
 
     def store_phase_metrics(row: dict[str, Any], prefix: str, payload: str) -> None:
         values, intervals = parse_metric_text(payload)
@@ -190,6 +205,61 @@ def parse_log(log_path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
                     int(class_counts_match.group("negative")),
                     int(class_counts_match.group("positive")),
                 )
+
+            # Associate train-task downloads with sequential 0-based rounds.
+            # evaluate_global downloads belong to the most recently received train task.
+            download_match = DOWNLOAD_RE.search(message)
+            if timestamp and download_match:
+                task_name = download_match.group("task").lower()
+                active_task_name = task_name
+                if task_name == "train":
+                    transfer_round = next_train_task_round
+                    current_train_task_round = transfer_round
+                    next_train_task_round += 1
+                else:
+                    transfer_round = current_train_task_round
+
+                if transfer_round is not None:
+                    size_bytes = int(download_match.group("bytes").replace(",", ""))
+                    elapsed = float(download_match.group("seconds"))
+                    perf_events.append({
+                        "timestamp": timestamp.isoformat(sep=" "),
+                        "line_number": line_number,
+                        "phase": "nvflare_communication",
+                        "operation": "nvflare_download",
+                        "round": transfer_round,
+                        "site": None,
+                        "task_name": task_name,
+                        "communication_direction": "download",
+                        "communication_payload_bytes": size_bytes,
+                        "communication_payload_mb": size_bytes / 1_000_000.0,
+                        "communication_elapsed_seconds": elapsed,
+                        "communication_throughput_mb_per_second": (
+                            size_bytes / 1_000_000.0 / elapsed if elapsed > 0 else np.nan
+                        ),
+                    })
+
+            upload_match = UPLOAD_RE.search(message)
+            if (timestamp and upload_match and current_train_task_round is not None
+                    and active_task_name == "train"):
+                size_bytes = int(upload_match.group("bytes").replace(",", ""))
+                elapsed = float(upload_match.group("seconds"))
+                perf_events.append({
+                    "timestamp": timestamp.isoformat(sep=" "),
+                    "line_number": line_number,
+                    "phase": "nvflare_communication",
+                    "operation": "nvflare_upload",
+                    "round": current_train_task_round,
+                    "site": None,
+                    "task_name": "train",
+                    "communication_direction": "upload",
+                    "communication_payload_bytes": size_bytes,
+                    "communication_payload_mb": size_bytes / 1_000_000.0,
+                    "communication_elapsed_seconds": elapsed,
+                    "communication_throughput_mb_per_second": (
+                        size_bytes / 1_000_000.0 / elapsed if elapsed > 0 else np.nan
+                    ),
+                })
 
             round_match = ROUND_START_RE.search(message)
             if round_match:
@@ -509,14 +579,14 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
 
     panels = [
         ("Run-epoch and held-out test elapsed time", "Seconds elapsed", "phase_time"),
-        ("communication_flare_send_round_total_time_seconds", "Seconds elapsed", "round_time"),
+        ("Communicator: SubmitUpdate / getTask transfer duration", "Seconds elapsed", "encrypted_transfer_time"),
         ("HE encryption + HE decryption time", "Seconds elapsed", "he_time"),
         ("communication_flare_receive_elapsed_seconds", "Seconds elapsed", "receive_time"),
         ("communication_flare_send_elapsed_seconds", "Seconds elapsed", "send_time"),
         ("heldout_evaluation_ack_flare_send_elapsed_seconds", "Seconds elapsed", "ack_time"),
-        ("Training and validation CPU memory peak", "Megabytes", "cpu_peak"),
-        ("Training and validation GPU memory peak allocated", "Megabytes", "gpu_peak_allocated"),
-        ("Communication send and receive payload size", "Megabytes", "payload_size"),
+        ("Training and validation CPU memory peak", "MB", "cpu_peak"),
+        ("Training and validation GPU memory peak allocated", "MB", "gpu_peak_allocated"),
+        ("Communicator: SubmitUpdate / getTask payload size", "MB", "encrypted_payload_size"),
     ]
 
     fig, axes = plt.subplots(3, 3, figsize=(21, 16), squeeze=False)
@@ -613,6 +683,36 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
                 ax, column="communication_flare_send_round_total_time_seconds",
                 label="communication_flare_send_round_total_time_seconds",
             )
+        elif panel_id == "encrypted_transfer_time":
+            # Plot each actual Communicator transfer separately. Do not sum
+            # multiple task downloads into one round-level value: train and
+            # evaluate_global are distinct server-to-client transfers.
+            if not events.empty and {"phase", "operation", "communication_elapsed_seconds", "task_name"}.issubset(events.columns):
+                transfer_seconds = pd.to_numeric(events["communication_elapsed_seconds"], errors="coerce")
+                transfer_specs = (
+                    ("nvflare_upload", "train", "SubmitUpdate to: server (train)", "#762A83", "D", "-"),
+                    ("nvflare_download", "train", "Received from server: getTask=train", "#1B7837", "v", "--"),
+                    ("nvflare_download", "evaluate_global", "Received from server: getTask=evaluate_global", "#2166AC", "s", ":"),
+                )
+                for operation, task_name, label, color, marker, linestyle in transfer_specs:
+                    mask = (
+                        phase_values.eq("nvflare_communication")
+                        & operation_values.eq(operation)
+                        & events["task_name"].astype(str).str.lower().eq(task_name)
+                        & transfer_seconds.notna() & round_values.notna()
+                    )
+                    if mask.any():
+                        rows = pd.DataFrame({
+                            "round": round_values.loc[mask].astype(int),
+                            "value": transfer_seconds.loc[mask],
+                        }).sort_values("round")
+                        ax.plot(
+                            rows["round"], rows["value"], color=color, marker=marker,
+                            markersize=5.5, linewidth=1.8, linestyle=linestyle,
+                            label=label, markeredgecolor="white", markeredgewidth=0.35,
+                            zorder=3,
+                        )
+                        drew = True
         elif panel_id == "he_time":
             # Keep subplot 3's existing HE timing behavior unchanged: sum all
             # encryption/decryption elapsed events assigned to each round.
@@ -644,17 +744,17 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
         elif panel_id == "receive_time":
             drew |= plot_summary_metric(
                 ax, column="communication_flare_receive_elapsed_seconds",
-                label="communication_flare_receive_elapsed_seconds",
+                label="Application-level receive handoff (s)",
             )
         elif panel_id == "send_time":
             drew |= plot_summary_metric(
                 ax, column="communication_flare_send_elapsed_seconds",
-                label="communication_flare_send_elapsed_seconds",
+                label="Application-level send handoff (s)",
             )
         elif panel_id == "ack_time":
             drew |= plot_summary_metric(
                 ax, column="heldout_evaluation_ack_flare_send_elapsed_seconds",
-                label="heldout_evaluation_ack_flare_send_elapsed_seconds",
+                label="Held-out evaluation acknowledgement (s)",
             )
         elif panel_id == "cpu_peak":
             drew |= plot_summary_metric(
@@ -694,49 +794,59 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
                 label="validation_run_epoch_gpu_memory_peak_allocated_mb",
                 color="#E08214", marker="s", linestyle="--",
             )
-        elif panel_id == "payload_size":
-            # Payload fields in the summary CSV are stored in bytes. Convert
-            # only for display so subplot 9 and its legends are consistently MB.
-            bytes_to_megabytes = 1.0 / (1024.0 ** 2)
-            drew |= plot_summary_metric(
-                ax, column="communication_flare_send_payload_size",
-                label="communication_flare_send_payload_size (MB)",
-                value_scale=bytes_to_megabytes,
-            ) or plot_summary_metric(
-                ax, column="communication_flare_send_payload_size_bytes",
-                label="communication_flare_send_payload_size (MB)",
-                value_scale=bytes_to_megabytes,
-            )
-            drew |= plot_summary_metric(
-                ax, column="communication_flare_receive_payload_size",
-                label="communication_flare_receive_payload_size (MB)",
-                color="#1B7837", marker="v", linestyle="--",
-                value_scale=bytes_to_megabytes,
-            ) or plot_summary_metric(
-                ax, column="communication_flare_receive_payload_size_bytes",
-                label="communication_flare_receive_payload_size (MB)",
-                color="#1B7837", marker="v", linestyle="--",
-                value_scale=bytes_to_megabytes,
-            )
+        elif panel_id == "encrypted_payload_size":
+            # Actual Communicator payload for each individual transfer, in decimal MB.
+            # Keep task types separate; do not add two distinct downloads.
+            if not events.empty and {"phase", "operation", "communication_payload_mb", "task_name"}.issubset(events.columns):
+                payload_mb = pd.to_numeric(events["communication_payload_mb"], errors="coerce")
+                transfer_specs = (
+                    ("nvflare_upload", "train", "SubmitUpdate to: server (train)", "#762A83", "D", "-"),
+                    ("nvflare_download", "train", "Received from server: getTask=train", "#1B7837", "v", "--"),
+                    ("nvflare_download", "evaluate_global", "Received from server: getTask=evaluate_global", "#2166AC", "s", ":"),
+                )
+                for operation, task_name, label, color, marker, linestyle in transfer_specs:
+                    mask = (
+                        phase_values.eq("nvflare_communication")
+                        & operation_values.eq(operation)
+                        & events["task_name"].astype(str).str.lower().eq(task_name)
+                        & payload_mb.notna() & round_values.notna()
+                    )
+                    if mask.any():
+                        rows = pd.DataFrame({
+                            "round": round_values.loc[mask].astype(int),
+                            "value": payload_mb.loc[mask],
+                        }).sort_values("round")
+                        ax.plot(
+                            rows["round"], rows["value"], color=color, marker=marker,
+                            markersize=5.5, linewidth=1.8, linestyle=linestyle,
+                            label=label, markeredgecolor="white", markeredgewidth=0.35,
+                            zorder=3,
+                        )
+                        drew = True
 
         ax.set_title(title, fontsize=14, pad=9, weight="semibold")
         ax.set_ylabel(unit, fontsize=11)
         ax.set_xlabel("Federated round", fontsize=11)
-        if panel_id in {"phase_time", "round_time"}:
+        if panel_id == "phase_time":
             ax.set_ylim(0, 500)
+        elif panel_id == "encrypted_transfer_time":
+            # UPMC reaches ~784 s for SubmitUpdate; 900 s also covers Moffitt.
+            ax.set_ylim(0, 900)
         elif panel_id == "receive_time":
             ax.set_ylim(0, 6e-5)
-        elif panel_id == "send_time":
-            ax.set_ylim(0, 0.003)
-        elif panel_id == "ack_time":
-            ax.set_ylim(0, 0.002)
-        elif panel_id == "payload_size":
-            ax.set_ylim(0, 300)
+        elif panel_id in {"send_time", "ack_time"}:
+            ax.set_ylim(0, 0.005)
+        elif panel_id == "encrypted_payload_size":
+            ax.set_ylim(0, 2200)
         elif panel_id == "he_time":
-            ax.set_ylim(0, 20)
-        elif panel_id in {"cpu_peak", "gpu_peak_allocated"}:
-            # Equivalent of the previous 2.5e10-byte upper limit, expressed in MB.
-            ax.set_ylim(0, 2.5e10 / (1024.0 ** 2))
+            # Allow for the per-round sum of multiple HE operations in UPMC.
+            ax.set_ylim(0, 25)
+        elif panel_id == "cpu_peak":
+            # UPMC CPU peak reaches ~21.2 GB.
+            ax.set_ylim(0, 25000)
+        elif panel_id == "gpu_peak_allocated":
+            # Shared range accommodates both UPMC and Moffitt allocated GPU peaks.
+            ax.set_ylim(0, 25000)
         known_rounds = sorted(round_values.dropna().astype(int).unique())
         if known_rounds:
             ax.set_xticks(known_rounds)
