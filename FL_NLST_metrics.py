@@ -89,6 +89,14 @@ BOOL_METRIC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Optional class-count record used to recover true accuracy when a log
+# reports balanced accuracy, sensitivity, and specificity only.
+TEST_CLASS_COUNTS_RE = re.compile(
+    r"test label counts \(0/1\):\s*\{0:\s*(?P<negative>\d+),\s*1:\s*(?P<positive>\d+)\}",
+    re.IGNORECASE,
+)
+
+
 
 def ci_match_values(match: re.Match) -> tuple[float, float, float]:
     return (
@@ -156,6 +164,7 @@ def parse_log(log_path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     perf_events: list[dict[str, Any]] = []
     eval_start_times: dict[int, datetime] = {}
     latest_eval_task_time: datetime | None = None
+    test_class_counts: tuple[int, int] | None = None  # (negative, positive)
 
     def store_phase_metrics(row: dict[str, Any], prefix: str, payload: str) -> None:
         values, intervals = parse_metric_text(payload)
@@ -174,6 +183,13 @@ def parse_log(log_path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 
             if timestamp and EVAL_TASK_RE.search(message):
                 latest_eval_task_time = timestamp
+
+            class_counts_match = TEST_CLASS_COUNTS_RE.search(message)
+            if class_counts_match:
+                test_class_counts = (
+                    int(class_counts_match.group("negative")),
+                    int(class_counts_match.group("positive")),
+                )
 
             round_match = ROUND_START_RE.search(message)
             if round_match:
@@ -241,6 +257,23 @@ def parse_log(log_path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     metrics_df = pd.DataFrame(records.values()).sort_values("round").reset_index(drop=True)
     events_df = pd.DataFrame(perf_events)
+
+    # Exp_01 logs balanced accuracy rather than ordinary held-out accuracy.
+    # Recover ordinary accuracy from sensitivity/specificity and the actual
+    # held-out class counts recorded in the log. Balanced accuracy is not
+    # substituted for accuracy because the classes are imbalanced.
+    if test_class_counts is not None:
+        n_negative, n_positive = test_class_counts
+        n_total = n_negative + n_positive
+        if n_total > 0 and {"test_sensitivity", "test_specificity"}.issubset(metrics_df.columns):
+            if "test_accuracy" not in metrics_df.columns:
+                metrics_df["test_accuracy"] = (
+                    metrics_df["test_sensitivity"] * (n_positive / n_total)
+                    + metrics_df["test_specificity"] * (n_negative / n_total)
+                )
+                metrics_df["test_accuracy_source"] = (
+                    "derived_from_sensitivity_specificity_and_test_class_counts"
+                )
 
     aliases = {
         "validation_loss": "loss",
@@ -330,11 +363,18 @@ def plot_metric_comparison(df: pd.DataFrame, output_path: Path, plot_label: str)
     validation and held-out testing. PR AUC, ROC AUC, sensitivity and
     specificity compare validation and held-out testing only.
     """
-    # Use patient_loss for the Loss panel because this is the loss quantity
-    # that has explicitly logged confidence intervals in all three phases.
+    # Preserve Exp_04 patient_loss plotting. For earlier logs such as Exp_01,
+    # fall back to ordinary loss when patient_loss is unavailable.
+    loss_metric = (
+        "patient_loss"
+        if all(f"{phase}_patient_loss" in df.columns and
+               pd.to_numeric(df[f"{phase}_patient_loss"], errors="coerce").notna().any()
+               for phase in ("training", "validation"))
+        else "loss"
+    )
     plot_specs = (
         ("accuracy", "Accuracy", ("training", "validation", "test")),
-        ("patient_loss", "Loss", ("training", "validation")),
+        (loss_metric, "Loss", ("training", "validation")),
         ("pr_auc", "PR AUC", ("validation", "test")),
         ("roc_auc", "ROC AUC", ("validation", "test")),
         ("sensitivity", "Sensitivity", ("validation", "test")),
@@ -379,7 +419,7 @@ def plot_metric_comparison(df: pd.DataFrame, output_path: Path, plot_label: str)
         ax.set_xlabel("Federated round", fontsize=11)
 
         # All metrics except Loss are proportions/rates.
-        if metric != "patient_loss":
+        if title != "Loss":
             ax.set_ylim(0, 1.05)
 
         ax.tick_params(axis="both", labelsize=10)
@@ -406,51 +446,53 @@ def plot_metric_comparison(df: pd.DataFrame, output_path: Path, plot_label: str)
 
 def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
                              output_path: Path, plot_label: str) -> None:
-    """Plot the nine requested operational and resource metric panels."""
-    if events.empty:
-        return
-
+    """Plot the requested operational and resource metrics by federated round."""
     events = events.copy()
-    events["_plot_timestamp"] = pd.to_datetime(
-        events.get("timestamp"), errors="coerce"
-    )
-    events["_plot_round"] = pd.to_numeric(events.get("round"), errors="coerce")
+    if not events.empty:
+        events["_plot_timestamp"] = pd.to_datetime(
+            events.get("timestamp"), errors="coerce"
+        )
+        events["_plot_round"] = pd.to_numeric(events.get("round"), errors="coerce")
+    else:
+        events["_plot_timestamp"] = pd.Series(dtype="datetime64[ns]")
+        events["_plot_round"] = pd.Series(dtype=float)
 
-    # HE PERF events in this client log have round=null. For plotting only,
-    # associate encryption with the preceding round-specific update send and
-    # decryption with the following round-specific receive. The source events
-    # and exported event CSV retain their original null round values.
+    # HE PERF events in this client log can have round=null. Preserve the
+    # existing association logic for subplot 3; exported source events remain
+    # unchanged and retain their original round values.
     phase_values = events.get("phase", pd.Series(index=events.index, dtype=object)).astype(str)
     operation_values = events.get("operation", pd.Series(index=events.index, dtype=object)).astype(str)
-    payload_values = pd.to_numeric(events.get("payload_size_bytes"), errors="coerce")
+    round_values = pd.to_numeric(events["_plot_round"], errors="coerce")
+    payload_values = pd.to_numeric(
+        events.get("payload_size_bytes", pd.Series(index=events.index, dtype=float)),
+        errors="coerce",
+    )
     send_refs = events.loc[
         phase_values.eq("communication") & operation_values.eq("flare_send")
-        & events["_plot_round"].notna() & payload_values.notna()
+        & round_values.notna() & payload_values.notna()
     ].sort_values("_plot_timestamp")
     receive_refs = events.loc[
         phase_values.eq("communication") & operation_values.eq("flare_receive")
-        & events["_plot_round"].notna()
+        & round_values.notna()
     ].sort_values("_plot_timestamp")
 
     for idx, event in events.loc[
-        events["_plot_round"].isna() & phase_values.eq("he_encryption")
+        round_values.isna() & phase_values.eq("he_encryption")
     ].iterrows():
         prior = send_refs.loc[send_refs["_plot_timestamp"] <= event["_plot_timestamp"]]
         if not prior.empty:
             events.at[idx, "_plot_round"] = prior.iloc[-1]["_plot_round"]
 
     for idx, event in events.loc[
-        events["_plot_round"].isna() & phase_values.eq("he_decryption")
+        round_values.isna() & phase_values.eq("he_decryption")
     ].iterrows():
         following = receive_refs.loc[
             receive_refs["_plot_timestamp"] >= event["_plot_timestamp"]
         ]
         if not following.empty:
             events.at[idx, "_plot_round"] = following.iloc[0]["_plot_round"]
+    round_values = pd.to_numeric(events["_plot_round"], errors="coerce")
 
-    # Keep marker shape and line style consistent across panels: phase is
-    # identified by color/marker, while solid vs dashed distinguishes paired
-    # start/end measurements.
     phase_styles = {
         "training": {"color": "#2166AC", "marker": "o", "linestyle": "-"},
         "validation": {"color": "#E08214", "marker": "s", "linestyle": "--"},
@@ -462,123 +504,122 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
         "he_decryption": {"color": "#B2182B", "marker": "s", "linestyle": "--"},
         "aggregation": {"color": "#1B7837", "marker": "v", "linestyle": "-"},
         "server_aggregation": {"color": "#1B7837", "marker": "v", "linestyle": "-"},
-    }
-    phase_label = {
-        "training": "Training", "validation": "Validation",
-        "testing": "Testing", "test": "Testing", "heldout_test": "Testing",
-        "he_encryption": "HE encryption", "he_decryption": "HE decryption",
-        "communication": "Communication",
-    }
-    mb_fields = {
-        "cpu_memory_start_mb", "cpu_memory_end_mb", "cpu_memory_peak_mb",
-        "gpu_memory_peak_allocated_mb", "gpu_memory_peak_reserved_mb",
-        "gpu_memory_allocated_mb", "gpu_memory_reserved_mb",
+        "heldout_evaluation_ack": {"color": "#7B3294", "marker": "P", "linestyle": ":"},
     }
 
     panels = [
-        ("Training, validation & testing", "Seconds elapsed", "phase_time"),
-        ("Full federation-round elapsed time", "Seconds elapsed", "round_time"),
+        ("Run-epoch and held-out test elapsed time", "Seconds elapsed", "phase_time"),
+        ("communication_flare_send_round_total_time_seconds", "Seconds elapsed", "round_time"),
         ("HE encryption + HE decryption time", "Seconds elapsed", "he_time"),
-        ("CPU memory start vs. end (training, validation)", "Bytes", "cpu_train_val"),
-        ("HE memory: start and end", "Bytes", "he_memory"),
-        ("Peak CPU memory", "Bytes", "peak_cpu"),
-        ("Peak GPU memory allocated", "Bytes", "peak_gpu_allocated"),
-        ("Peak GPU memory reserved", "Bytes", "peak_gpu_reserved"),
-        ("Client-to-server weight update size", "Bytes", "update_size"),
+        ("communication_flare_receive_elapsed_seconds", "Seconds elapsed", "receive_time"),
+        ("communication_flare_send_elapsed_seconds", "Seconds elapsed", "send_time"),
+        ("heldout_evaluation_ack_flare_send_elapsed_seconds", "Seconds elapsed", "ack_time"),
+        ("Training and validation CPU memory peak", "Megabytes", "cpu_peak"),
+        ("Training and validation GPU memory peak allocated", "Megabytes", "gpu_peak_allocated"),
+        ("Communication send and receive payload size", "Megabytes", "payload_size"),
     ]
-
-    # Determine a single shared linear y-axis range for every memory panel.
-    memory_keys = [
-        "cpu_memory_start_mb", "cpu_memory_end_mb", "cpu_memory_peak_mb",
-        "gpu_memory_peak_allocated_mb", "gpu_memory_peak_reserved_mb",
-    ]
-    all_memory_bytes = []
-    for key in memory_keys:
-        if key in events.columns:
-            vals = pd.to_numeric(events[key], errors="coerce").dropna()
-            if not vals.empty:
-                all_memory_bytes.extend((vals * (1024.0 ** 2)).tolist())
-    memory_ylim = (0.0, max(all_memory_bytes) * 1.08 if all_memory_bytes else 1.0)
-    if memory_ylim[1] <= 0:
-        memory_ylim = (0.0, 1.0)
 
     fig, axes = plt.subplots(3, 3, figsize=(21, 16), squeeze=False)
     axes_flat = axes.ravel()
-    round_values = pd.to_numeric(events["_plot_round"], errors="coerce")
 
-    def plot_event_series(ax, key: str, phases: tuple[str, ...], label_suffix: str = "",
-                          linestyle_override: str | None = None) -> bool:
-        if key not in events.columns:
+    def plot_event_metric(
+        ax, *, phase: str, operation: str, field: str, label: str,
+        aggregate: str | None = None, fallback_fields: tuple[str, ...] = (),
+        color: str | None = None, marker: str | None = None,
+        linestyle: str | None = None, convert_mb: bool = False,
+    ) -> bool:
+        """Plot one explicitly identified PERF metric, optionally reduced per round."""
+        if events.empty:
             return False
-        values = pd.to_numeric(events[key], errors="coerce")
-        drew = False
-        for phase in phases:
-            mask = phase_values.eq(phase) & values.notna() & round_values.notna()
-            if not mask.any():
-                continue
-            rows = events.loc[mask].copy()
-            rows["_round"] = round_values.loc[rows.index].to_numpy(dtype=float)
-            rows["_value"] = values.loc[rows.index].to_numpy(dtype=float)
-            if key in mb_fields:
-                rows["_value"] *= 1024.0 ** 2
-            if phase == "communication":
-                rows = rows.loc[rows["operation"].astype(str).eq("flare_send")]
-            if rows.empty:
-                continue
-            rows = rows.sort_values(["_round", "_plot_timestamp"])
-            style = phase_styles.get(phase, phase_styles["training"])
-            label = phase_label.get(phase, phase.replace("_", " ").title())
-            if label_suffix:
-                label = f"{label_suffix} — {label}"
-            ax.plot(
-                rows["_round"].to_numpy(dtype=float),
-                rows["_value"].to_numpy(dtype=float),
-                color=style["color"], marker=style["marker"], markersize=4.5,
-                linewidth=1.6, linestyle=linestyle_override or style["linestyle"],
-                alpha=0.95, label=label, markeredgecolor="white", markeredgewidth=0.3,
-                solid_capstyle="round", dash_capstyle="round", zorder=3,
-            )
-            drew = True
-        return drew
+        selected_field = next(
+            (candidate for candidate in (field, *fallback_fields) if candidate in events.columns),
+            None,
+        )
+        if selected_field is None:
+            return False
+        values = pd.to_numeric(events[selected_field], errors="coerce")
+        mask = (
+            phase_values.eq(phase) & operation_values.eq(operation)
+            & values.notna() & round_values.notna()
+        )
+        if not mask.any():
+            return False
+        rows = pd.DataFrame({
+            "round": round_values.loc[mask].astype(float),
+            "value": values.loc[mask].astype(float),
+            "timestamp": events.loc[mask, "_plot_timestamp"],
+        })
+        if aggregate:
+            rows = rows.groupby("round", as_index=False)["value"].agg(aggregate)
+        else:
+            rows = rows.sort_values(["round", "timestamp"])
+        style = phase_styles.get(phase, phase_styles["communication"])
+        ax.plot(
+            rows["round"].to_numpy(dtype=float),
+            rows["value"].to_numpy(dtype=float),
+            color=color or style["color"], marker=marker or style["marker"],
+            markersize=5.0, linewidth=1.7,
+            linestyle=linestyle or style["linestyle"], alpha=0.95,
+            label=label, markeredgecolor="white", markeredgewidth=0.35,
+            solid_capstyle="round", dash_capstyle="round", zorder=3,
+        )
+        return True
+
+    def plot_summary_metric(
+        ax, *, column: str, label: str, color: str | None = None,
+        marker: str | None = None, linestyle: str | None = None,
+        value_scale: float = 1.0,
+    ) -> bool:
+        """Plot round-level CSV values, applying an optional display-unit scale."""
+        if column not in metrics.columns:
+            return False
+        rows = metrics[["round", column]].copy()
+        rows["round"] = pd.to_numeric(rows["round"], errors="coerce")
+        rows[column] = pd.to_numeric(rows[column], errors="coerce") * value_scale
+        rows = rows.dropna().sort_values("round")
+        if rows.empty:
+            return False
+        style = phase_styles["communication"]
+        ax.plot(
+            rows["round"].to_numpy(dtype=float),
+            rows[column].to_numpy(dtype=float),
+            color=color or style["color"], marker=marker or style["marker"],
+            markersize=5.0, linewidth=1.7,
+            linestyle=linestyle or style["linestyle"], alpha=0.95,
+            label=label, markeredgecolor="white", markeredgewidth=0.35,
+            solid_capstyle="round", dash_capstyle="round", zorder=3,
+        )
+        return True
 
     for ax, (title, unit, panel_id) in zip(axes_flat, panels):
         drew = False
         if panel_id == "phase_time":
-            drew |= plot_event_series(
-                ax, "elapsed_seconds",
-                ("training", "validation", "testing", "test", "heldout_test"),
+            drew |= plot_summary_metric(
+                ax, column="training_run_epoch_elapsed_seconds",
+                label="training_run_epoch_elapsed_seconds", color="#2166AC",
+                marker="o", linestyle="-",
             )
-            # The held-out global evaluation duration is timestamp-derived.
-            if ("test_elapsed_secs" in metrics.columns
-                    and metrics["test_elapsed_secs"].notna().any()):
-                test = metrics[["round", "test_elapsed_secs"]].dropna().sort_values("round")
-                ax.plot(test["round"], test["test_elapsed_secs"], color="#000000",
-                        marker="^", markersize=5.0, linewidth=1.6, linestyle="-.",
-                        label="Testing", markeredgecolor="white", markeredgewidth=0.3,
-                        zorder=4)
-                drew = True
+            drew |= plot_summary_metric(
+                ax, column="validation_run_epoch_elapsed_seconds",
+                label="validation_run_epoch_elapsed_seconds", color="#E08214",
+                marker="s", linestyle="--",
+            )
+            drew |= plot_summary_metric(
+                ax, column="test_elapsed_secs", label="test_elapsed_seconds",
+                color="#000000", marker="^", linestyle="-.",
+            )
         elif panel_id == "round_time":
-            # This value is attached to the round's client update-send event.
-            # Reduce to one observation per round and label it as a full round,
-            # not as a communication operation.
-            if "round_total_time_seconds" in events.columns:
-                vals = pd.to_numeric(events["round_total_time_seconds"], errors="coerce")
-                mask = vals.notna() & round_values.notna()
-                if mask.any():
-                    temp = pd.DataFrame({"round": round_values[mask], "value": vals[mask]})
-                    temp = temp.groupby("round", as_index=False)["value"].max()
-                    ax.plot(temp["round"], temp["value"], color="#2166AC", marker="o",
-                            markersize=4.5, linewidth=1.7, linestyle="-",
-                            label="Full federation-round elapsed time",
-                            markeredgecolor="white", markeredgewidth=0.3, zorder=3)
-                    drew = True
+            drew |= plot_summary_metric(
+                ax, column="communication_flare_send_round_total_time_seconds",
+                label="communication_flare_send_round_total_time_seconds",
+            )
         elif panel_id == "he_time":
-            # Multiple HE decrypt PERF events can be associated with the same
-            # federated round. Plot one point per phase per round by summing
-            # the elapsed time of all events in that round; this represents
-            # the total HE processing time charged to that round and avoids
-            # overlapping/multiple decryption markers at the same x-value.
-            elapsed = pd.to_numeric(events.get("elapsed_seconds"), errors="coerce")
+            # Keep subplot 3's existing HE timing behavior unchanged: sum all
+            # encryption/decryption elapsed events assigned to each round.
+            elapsed = pd.to_numeric(
+                events.get("elapsed_seconds", pd.Series(index=events.index, dtype=float)),
+                errors="coerce",
+            )
             for phase in ("he_encryption", "he_decryption"):
                 mask = phase_values.eq(phase) & elapsed.notna() & round_values.notna()
                 if not mask.any():
@@ -600,41 +641,102 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
                     solid_capstyle="round", dash_capstyle="round", zorder=3,
                 )
                 drew = True
-        elif panel_id == "cpu_train_val":
-            for key, suffix, ls in (
-                ("cpu_memory_start_mb", "Start", "-"),
-                ("cpu_memory_end_mb", "End", "--"),
-            ):
-                for phase in ("training", "validation"):
-                    drew |= plot_event_series(ax, key, (phase,), suffix, ls)
-        elif panel_id == "he_memory":
-            for key, suffix, ls in (
-                ("cpu_memory_start_mb", "Start", "-"),
-                ("cpu_memory_end_mb", "End", "--"),
-            ):
-                for phase in ("he_encryption", "he_decryption"):
-                    drew |= plot_event_series(ax, key, (phase,), suffix, ls)
-        elif panel_id == "peak_cpu":
-            drew |= plot_event_series(ax, "cpu_memory_peak_mb", tuple(phase_styles))
-        elif panel_id == "peak_gpu_allocated":
-            drew |= plot_event_series(ax, "gpu_memory_peak_allocated_mb", tuple(phase_styles))
-        elif panel_id == "peak_gpu_reserved":
-            drew |= plot_event_series(ax, "gpu_memory_peak_reserved_mb", tuple(phase_styles))
-        elif panel_id == "update_size":
-            drew |= plot_event_series(ax, "payload_size_bytes", ("communication",))
+        elif panel_id == "receive_time":
+            drew |= plot_summary_metric(
+                ax, column="communication_flare_receive_elapsed_seconds",
+                label="communication_flare_receive_elapsed_seconds",
+            )
+        elif panel_id == "send_time":
+            drew |= plot_summary_metric(
+                ax, column="communication_flare_send_elapsed_seconds",
+                label="communication_flare_send_elapsed_seconds",
+            )
+        elif panel_id == "ack_time":
+            drew |= plot_summary_metric(
+                ax, column="heldout_evaluation_ack_flare_send_elapsed_seconds",
+                label="heldout_evaluation_ack_flare_send_elapsed_seconds",
+            )
+        elif panel_id == "cpu_peak":
+            drew |= plot_summary_metric(
+                ax, column="training_run_epoch_cpu_memory_peak",
+                label="training_run_epoch_cpu_memory_peak",
+                color="#2166AC", marker="o", linestyle="-",
+            ) or plot_summary_metric(
+                ax, column="training_run_epoch_cpu_memory_peak_mb",
+                label="training_run_epoch_cpu_memory_peak_mb",
+                color="#2166AC", marker="o", linestyle="-",
+            )
+            drew |= plot_summary_metric(
+                ax, column="validation_run_epoch_cpu_memory_peak",
+                label="validation_run_epoch_cpu_memory_peak",
+                color="#E08214", marker="s", linestyle="--",
+            ) or plot_summary_metric(
+                ax, column="validation_run_epoch_cpu_memory_peak_mb",
+                label="validation_run_epoch_cpu_memory_peak_mb",
+                color="#E08214", marker="s", linestyle="--",
+            )
+        elif panel_id == "gpu_peak_allocated":
+            drew |= plot_summary_metric(
+                ax, column="training_run_epoch_gpu_memory_peak_allocated",
+                label="training_run_epoch_gpu_memory_peak_allocated",
+                color="#2166AC", marker="o", linestyle="-",
+            ) or plot_summary_metric(
+                ax, column="training_run_epoch_gpu_memory_peak_allocated_mb",
+                label="training_run_epoch_gpu_memory_peak_allocated_mb",
+                color="#2166AC", marker="o", linestyle="-",
+            )
+            drew |= plot_summary_metric(
+                ax, column="validation_run_epoch_gpu_memory_peak_allocated",
+                label="validation_run_epoch_gpu_memory_peak_allocated",
+                color="#E08214", marker="s", linestyle="--",
+            ) or plot_summary_metric(
+                ax, column="validation_run_epoch_gpu_memory_peak_allocated_mb",
+                label="validation_run_epoch_gpu_memory_peak_allocated_mb",
+                color="#E08214", marker="s", linestyle="--",
+            )
+        elif panel_id == "payload_size":
+            # Payload fields in the summary CSV are stored in bytes. Convert
+            # only for display so subplot 9 and its legends are consistently MB.
+            bytes_to_megabytes = 1.0 / (1024.0 ** 2)
+            drew |= plot_summary_metric(
+                ax, column="communication_flare_send_payload_size",
+                label="communication_flare_send_payload_size (MB)",
+                value_scale=bytes_to_megabytes,
+            ) or plot_summary_metric(
+                ax, column="communication_flare_send_payload_size_bytes",
+                label="communication_flare_send_payload_size (MB)",
+                value_scale=bytes_to_megabytes,
+            )
+            drew |= plot_summary_metric(
+                ax, column="communication_flare_receive_payload_size",
+                label="communication_flare_receive_payload_size (MB)",
+                color="#1B7837", marker="v", linestyle="--",
+                value_scale=bytes_to_megabytes,
+            ) or plot_summary_metric(
+                ax, column="communication_flare_receive_payload_size_bytes",
+                label="communication_flare_receive_payload_size (MB)",
+                color="#1B7837", marker="v", linestyle="--",
+                value_scale=bytes_to_megabytes,
+            )
 
         ax.set_title(title, fontsize=14, pad=9, weight="semibold")
         ax.set_ylabel(unit, fontsize=11)
         ax.set_xlabel("Federated round", fontsize=11)
         if panel_id in {"phase_time", "round_time"}:
             ax.set_ylim(0, 500)
+        elif panel_id == "receive_time":
+            ax.set_ylim(0, 6e-5)
+        elif panel_id == "send_time":
+            ax.set_ylim(0, 0.003)
+        elif panel_id == "ack_time":
+            ax.set_ylim(0, 0.002)
+        elif panel_id == "payload_size":
+            ax.set_ylim(0, 300)
         elif panel_id == "he_time":
             ax.set_ylim(0, 20)
-        elif unit == "Seconds elapsed":
-            ax.set_ylim(bottom=0)
-        elif panel_id in {"cpu_train_val", "he_memory", "peak_cpu", "peak_gpu_allocated", "peak_gpu_reserved"}:
-            # All memory panels use the same linear byte scale and limits.
-            ax.set_ylim(*memory_ylim)
+        elif panel_id in {"cpu_peak", "gpu_peak_allocated"}:
+            # Equivalent of the previous 2.5e10-byte upper limit, expressed in MB.
+            ax.set_ylim(0, 2.5e10 / (1024.0 ** 2))
         known_rounds = sorted(round_values.dropna().astype(int).unique())
         if known_rounds:
             ax.set_xticks(known_rounds)
@@ -642,7 +744,7 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
         ax.grid(axis="y", alpha=0.25, linewidth=0.8)
         ax.spines[["top", "right"]].set_visible(False)
         if drew:
-            ax.legend(frameon=False, fontsize=8.5, loc="best", ncol=1)
+            ax.legend(frameon=False, fontsize=8.2, loc="best", ncol=1)
         else:
             ax.text(0.5, 0.5, "No matching measurements in this log",
                     transform=ax.transAxes, ha="center", va="center",
@@ -655,7 +757,6 @@ def plot_operational_metrics(events: pd.DataFrame, metrics: pd.DataFrame,
     fig.tight_layout(rect=[0.02, 0.02, 0.98, 0.975], h_pad=2.2, w_pad=1.6)
     fig.savefig(output_path, dpi=350, bbox_inches="tight")
     plt.close(fig)
-
 
 def ci_coverage_summary(df: pd.DataFrame) -> dict[str, dict[str, int]]:
     """Return the number of round-level CIs captured for each phase."""
